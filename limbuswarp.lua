@@ -1,7 +1,7 @@
 addon.name    = 'limbuswarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
 addon.version = '1.0';
-addon.desc    = 'Limbus (Apollyon/Temenos) NPC warp commands. Per-character; fire across boxes via Multisend.';
+addon.desc    = 'Limbus (Apollyon/Temenos) NPC warp commands.';
 
 require('common');
 local chat = require('chat');
