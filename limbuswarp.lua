@@ -10,6 +10,7 @@ local chat = require('chat');
 -- Tunables
 ----------------------------------------------------------------------------------------------------
 local SEARCH_RANGE     = 6.0;   -- yalms; vortices are clustered, so keep this tight
+local SEARCH_RANGE_SO  = 20.0;  -- SORTIE: devices/gadgets/bitzers are spread out, so reach wider
 local POKE_TIMEOUT     = 3.0;   -- seconds to wait for the NPC menu after poking
 local POKE_POLL        = 0.1;   -- poll interval while awaiting the menu
 local D_AFTER_UPDATE   = 0.10;  -- delay after the 0x016 update request
@@ -27,7 +28,6 @@ local D_SO_COMPLETE_LONG = 2.00;-- SORTIE: longer gap for menu 1013 (stops caske
 ----------------------------------------------------------------------------------------------------
 local ZONE_TEMENOS  = 37;
 local ZONE_APOLLYON = 38;
-local ZONE_ODYSSEY  = 298;
 local ODYSSEY_ZONES = T{ [298] = true, [279] = true };
 local SORTIE_ZONES  = T{ [133] = true, [189] = true, [275] = true };
 
@@ -219,7 +219,7 @@ local OD_CONFLUX_PAIR = {
 -- Translocators are picked explicitly with /od 1|2|3.
 local OD_TRANS = { [1]='T1', [2]='T2', [3]='T3' };
 
--- SORTIE 4: routing keyed on the live menu id (+ origination for the gadget hub).
+
 local SO_BITZER_PAIR = {
     [1010]='bitzer_e',[1011]='bitzer_f',[1012]='bitzer_g',[1013]='bitzer_h',
     [1014]='bitzer_a',[1015]='bitzer_b',[1016]='bitzer_c',[1017]='bitzer_d',
@@ -231,7 +231,7 @@ local SO_GADGET_BY_ORIG = {
 local SO_DEVICE_BY_ARG = {
     s='device_', a='device_a', b='device_b', c='device_c', d='device_d',
 };
--- SORTIE: each device's own menu id, for the "already at that location" guard (superwarp parity).
+
 local SO_DEVICE_MENU = {
     device_=1000, device_a=1001, device_b=1002, device_c=1003, device_d=1004,
 };
@@ -247,8 +247,13 @@ local state = {
     npc_id      = nil,      -- live NPC server id from the menu packet
     npc_index   = nil,      -- live NPC target index from the menu packet
     block_menu  = false,    -- block the NPC menu packet (floor warps only) so the client UI doesn't fight the injected sequence
+    local_issue = false,    -- ISSUER-LAST: true when THIS box typed the command (vs received it via Multisend relay)
     so_orig     = nil,      -- SORTIE 5: Menu Parameters byte 0x08 (gadget-hub origination)
     so_param_c  = nil,      -- SORTIE 5: Menu Parameters byte 0x0C (Aminon difficulty + repop bits)
+    last_nid    = nil,      -- NPC server id of the last captured menu
+    last_nidx   = nil,      -- NPC target index of the last captured menu
+    last_menu   = nil,      -- last captured menu id
+    last_zone   = nil,      -- zone at the time of the last captured menu
 };
 
 ----------------------------------------------------------------------------------------------------
@@ -265,7 +270,7 @@ local function zonekey(zone)
     if (zone == ZONE_APOLLYON) then return 'apollyon'; end
     if (zone == ZONE_TEMENOS) then return 'temenos'; end
     if (ODYSSEY_ZONES[zone]) then return 'odyssey'; end 
-    if (SORTIE_ZONES[zone]) then return 'sortie'; end
+    if (SORTIE_ZONES[zone]) then return 'sortie'; end    
     return nil;
 end
 
@@ -275,6 +280,35 @@ local function player_index()
 end
 local function player_zone()
     return AshitaCore:GetMemoryManager():GetParty():GetMemberZone(0);
+end
+
+-- ISSUER-LAST: Multisend injects the relayed command into EVERY box, so e.injected is true
+-- everywhere and can't single out the issuer.GetForegroundWindow() is
+-- system-wide, so every box reads the SAME hwnd -- only the issuer's box owns that window's
+-- process id. Returns true on the box issuing command.
+-- if FFI is unavailable or nothing is focused, returns false and stagger_delay() falls back to rank.
+local is_foreground;
+do
+    local ok, ffi = pcall(require, 'ffi');
+    if (ok) then
+        pcall(ffi.cdef, [[
+            void* GetForegroundWindow(void);
+            unsigned long GetWindowThreadProcessId(void* hWnd, unsigned long* lpdwProcessId);
+            unsigned long GetCurrentProcessId(void);
+        ]]);
+        local pidbuf = ffi.new('unsigned long[1]');
+        is_foreground = function()
+            local matched, res = pcall(function()
+                local hwnd = ffi.C.GetForegroundWindow();
+                if (hwnd == nil) then return false; end
+                ffi.C.GetWindowThreadProcessId(hwnd, pidbuf);
+                return pidbuf[0] == ffi.C.GetCurrentProcessId();
+            end);
+            return matched and res or false;
+        end
+    else
+        is_foreground = function() return false; end  -- FFI unavailable: degrade to plain rank ordering
+    end
 end
 
 -- Identify the active Sheol from a poked NPC's server id (menu ids are reused across A/B/C).
@@ -288,8 +322,10 @@ local function odyssey_sheol(sid)
 end
 
 -- Stagger multisent warps: rank this character among the local party by server id and delay
--- by rank * STAGGER_STEP so five boxes don't poke/resolve the NPC on the same frame.
--- Solo or party-leader-by-id -> rank 0 -> no delay. Uses only entity/party ids already proven elsewhere.
+-- by rank * STAGGER_STEP so the crew don't poke/resolve the NPC on the same frame.
+-- ISSUER-LAST: the box that issued the command yields to everyone else -- it fires one slot past
+-- the highest follower rank so its own poke lands last (solo issuer still gets 0, nobody to wait on).
+-- Followers keep their server-id order. Uses only entity/party ids already proven elsewhere.
 local function stagger_delay()
     local mm    = AshitaCore:GetMemoryManager();
     local party = mm:GetParty();
@@ -298,17 +334,21 @@ local function stagger_delay()
     if (self_idx == nil or self_idx == 0) then return 0; end
     local mine = ent:GetServerId(self_idx);
     if (mine == nil or mine == 0) then return 0; end
-    local rank = 0;
+    local rank, others = 0, 0;
     for i = 1, 5 do
         local tidx = party:GetMemberTargetIndex(i);
         if (tidx ~= nil and tidx ~= 0) then
             local sid = ent:GetServerId(tidx);
-            if (sid ~= nil and sid ~= 0 and sid < mine) then
-                rank = rank + 1;
+            if (sid ~= nil and sid ~= 0) then
+                others = others + 1;
+                if (sid < mine) then rank = rank + 1; end
             end
         end
     end
-    local d = rank * STAGGER_STEP;
+    -- ISSUER-LAST: a follower's rank is in 0..others; slot (others + 1) is strictly past all of them.
+    -- Solo (others == 0) keeps slot 0 so a lone issuer isn't penalised with a needless delay.
+    local slot = (state.local_issue and others > 0) and (others + 1) or rank;
+    local d = slot * STAGGER_STEP;
     if (d > STAGGER_MAX) then d = STAGGER_MAX; end
     return d;
 end
@@ -324,7 +364,7 @@ local function find_npc(nameset, range)
     local py = ent:GetLocalPositionY(pidx);
     local pz = ent:GetLocalPositionZ(pidx);
 
-    local best_id, best_index, best_name, best_d = nil, nil, nil, nil;
+    local best_id, best_index, best_d = nil, nil, nil; 
     local count = ent:GetEntityMapSize();
     
     for i = 0, count - 1 do
@@ -339,7 +379,7 @@ local function find_npc(nameset, range)
                         local dz = ent:GetLocalPositionZ(i) - pz;
                         local d  = math.sqrt(dx*dx + dy*dy + dz*dz);
                         if (d <= range and (best_d == nil or d < best_d)) then
-                            best_id, best_index, best_name, best_d = sid, i, (name:gsub('%z.*$', '')), d;
+                            best_id, best_index, best_d = sid, i, d;
                         end
                         break;  -- one match per NPC is enough
                     end
@@ -347,16 +387,17 @@ local function find_npc(nameset, range)
             end
         end
     end
-    return best_id, best_index, best_name;
+    return best_id, best_index; 
 end
--------------------------------------------------------------------------------------------
+----------------------------------------------------------------------------------------------------
 -- Packet construction
 --   Ashita's AddOutgoingPacket takes the FULL packet (4-byte header included) as a byte table.
 --   Header word = (id & 0x1FF) | (size_in_dwords << 9); the sync bytes are left 0 for the client.
 ----------------------------------------------------------------------------------------------------
 local function make_packet(id, fmt, ...)
     local payload = struct.pack(fmt, ...);
-    while ((4 + #payload) % 4) ~= 0 do payload = payload .. '\0'; end  -- dword align (defensive)
+    local pad = (4 - #payload % 4) % 4;
+    if (pad > 0) then payload = payload .. string.rep('\0', pad); end
     local dwords  = (4 + #payload) / 4;
     local header  = struct.pack('H', bit.bor(bit.band(id, 0x1FF), bit.lshift(dwords, 9))) .. '\0\0';
     return (header .. payload):totable();
@@ -395,6 +436,20 @@ local function general_release()
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 });
 end
 
+-- Tell the SERVER the event is over. general_release() only injects an INCOMING 0x052
+-- (client side); a skipped/interrupted warp can leave the server event-locked, so every
+-- subsequent poke times out. This replays the cancel-0x05B (opt 0, u1 16384 -- the same
+-- shape the repop path uses) against the last captured menu to drop the event server-side.
+-- VERIFY: confirm this clears a real interrupted-warp lock in Apollyon / Odyssey / Sortie.
+local function server_release()
+    if (state.last_nid == nil or state.last_menu == nil) then return false; end
+    p_event_option(state.last_nid, state.last_nidx, state.last_zone or player_zone(), state.last_menu, 0, false, 16384);
+    return true;
+end
+
+-- single abort path for run_warp. warn + clear busy; release=true also feeds
+-- synthetic 0x052s (use when a menu was opened/blocked). NPC-not-found and timeout
+-- paths pass false, since no menu was ever blocked there.
 local function abort(msg, release)
     warn(msg);
     if (release) then general_release(); end
@@ -440,7 +495,7 @@ local function run_warp(plan)
 
     ashita.tasks.once(stagger_delay(), function()
         -- 1) Find the NPC.
-        local id, index, name = find_npc(plan.names, plan.range);  -- SORTIE FIX
+        local id, index = find_npc(plan.names, plan.range);  -- OPT 3: dropped unused 'name' local
         if (id == nil) then
             abort('No usable NPC within range. Stand next to ' .. (plan.what or 'the vortex/conflux') .. '.', false);
             return;
@@ -451,7 +506,7 @@ local function run_warp(plan)
         state.poke_id    = id;
         state.block_menu = true;
         state.menu_id, state.npc_id, state.npc_index = nil, nil, nil;
-        state.so_orig, state.so_param_c = nil, nil; 
+        state.so_orig, state.so_param_c = nil, nil;
 
         local waited, repoked = 0, false;
         p_poke(id, index);
@@ -536,6 +591,8 @@ local function run_warp(plan)
             return;
         end
 
+        --   Destination is resolved from the live menu id, plus origination/difficulty read
+        --   from the menu packet's Menu Parameters (state.so_orig / state.so_param_c).
         if (plan.kind == 'so_device' or plan.kind == 'so_port'
             or plan.kind == 'so_aminon' or plan.kind == 'so_repop') then
             if (not SORTIE_ZONES[zone]) then
@@ -579,7 +636,7 @@ local function run_warp(plan)
                     return;
                 end
                 dkey = plan.dkey;
-                if (SO_DEVICE_MENU[dkey] == menu) then 
+                if (SO_DEVICE_MENU[dkey] == menu) then  -- already-at-location guard
                     abort('Already at ' .. (DEST.sortie[dkey] and DEST.sortie[dkey].name or 'that device') .. '.', true);
                     return;
                 end
@@ -691,16 +748,19 @@ local function show_help()
     log('  back            - retreat one floor');
     log('  <floor>         - direct: e.g. nw1, se3, n7, c4, cn, e (entrance)');
     log('  reset           - forcefully reset the addon state if it gets stuck');
+    log('  unlock          - clear a SERVER-side event lock (after an interrupted warp)');
     log('Odyssey commands (/od or /odyssey):');
     log('  port            - warp to the paired Conflux (the other side)');
     log('  1 | 2 | 3       - warp to Translocator #1/#2/#3 in this Sheol');
     log('  reset           - forcefully reset the addon state if it gets stuck');
+    log('  unlock          - clear a SERVER-side event lock (after an interrupted warp)');
     log('Sortie commands (/so or /sortie):');
     log('  port            - smart warp (gadget hub <-> gadget, bitzer pair, Aminon)');
     log('  device <s|a|b|c|d> - warp to a Diaphanous Device');
     log('  normal | hard   - set Aminon difficulty (at Aminon\'s gadget)');
     log('  repop           - rematerialize monsters (devices / basement bitzers)');
     log('  reset           - forcefully reset the addon state if it gets stuck');
+    log('  unlock          - clear a SERVER-side event lock (after an interrupted warp)');
 end
 
 local function resolve_direct_key(zone, token)
@@ -720,7 +780,9 @@ ashita.events.register('command', 'command_cb', function(e)
     end
     e.blocked = true;
     local is_od = args[1]:any('/od', '/odyssey');
-    local is_so = args[1]:any('/so', '/sortie');  -- SORTIE 10
+    local is_so = args[1]:any('/so', '/sortie'); 
+    -- ISSUER-LAST
+    state.local_issue = is_foreground();
 
     if (#args < 2 or args[2]:any('help', '?')) then
         show_help();
@@ -728,19 +790,29 @@ ashita.events.register('command', 'command_cb', function(e)
     end
 
     local sub = args[2]:lower();
-
-    if (sub == 'reset') then
+    --   reset  = full clear (also forgets the live poke ids); unlock = lighter (keeps them).
+    --   Both now also fire server_release(): general_release() only fakes an INCOMING 0x052
+    --   (client side); if the SERVER is still event-locked after an interrupted warp, pokes
+    --   time out forever until we replay a cancel-0x05B against the last captured menu.
+    if (sub == 'reset' or sub == 'unlock') then
         state.busy       = false;
         state.awaiting   = false;
-        state.poke_id    = nil;
-        state.menu_id    = nil;
-        state.npc_id     = nil;
-        state.npc_index  = nil;
         state.block_menu = false;
-        state.so_orig    = nil;   -- SORTIE 11
-        state.so_param_c = nil;   -- SORTIE 11
-        general_release();        -- synthetic menu-release packets so the client UI unfreezes
-        log('State reset. Menu locks cleared.');
+        if (sub == 'reset') then
+            state.poke_id    = nil;
+            state.menu_id    = nil;
+            state.npc_id     = nil;
+            state.npc_index  = nil;
+            state.so_orig    = nil;  
+            state.so_param_c = nil;   
+        end
+        local sent = server_release();  -- outgoing event-end to the SERVER (uses last-event snapshot)
+        general_release();              -- incoming event-end to the client UI
+        if (sent) then
+            log((sub == 'reset' and 'State reset' or 'Unlock sent') .. ': server + client event-end fired.');
+        else
+            log('Cleared client UI; no stored event to cancel server-side. Zone or relog if still locked.');
+        end
         return;
     end
 
@@ -769,6 +841,7 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
 
+    -- Sortie dispatch.
     if (is_so) then
         if (zonekey(zone) ~= 'sortie') then
             warn('Not inside Sortie.');
@@ -873,7 +946,7 @@ ashita.events.register('packet_in', 'packet_in_cb', function(e)
     else -- 0x034
         npc_index  = struct.unpack('H', data, 0x28 + 1);
         menu_id    = struct.unpack('H', data, 0x2C + 1);
-        -- Menu Parameters is a 32-byte blob at 0x08
+        -- Menu Parameter is a 32-byte blob at 0x08 (Windower fields.incoming[0x034]).
         so_orig    = struct.unpack('B', data, 0x08 + 1);  -- byte 1: gadget-hub origination
         so_param_c = struct.unpack('B', data, 0x0C + 1);  -- byte 5: Aminon difficulty (0/1/2) + repop bits 0x10/0x20
     end
@@ -884,13 +957,16 @@ ashita.events.register('packet_in', 'packet_in_cb', function(e)
     state.npc_id     = npc_id;
     state.npc_index  = npc_index;
     state.menu_id    = menu_id;
-    state.so_orig    = so_orig;     -- SORTIE 7 (nil for 0x032 menus, which carry no parameters)
-    state.so_param_c = so_param_c;  -- SORTIE 7
+    state.so_orig    = so_orig;     -- (nil for 0x032 menus, which carry no parameters)
+    state.so_param_c = so_param_c;  
+
+
+    state.last_nid  = npc_id;
+    state.last_nidx = npc_index;
+    state.last_menu = menu_id;
+    state.last_zone = player_zone();
     state.awaiting   = false;
 
-    -- Suppress the client's own menu so only our injected option/move packets drive
-    -- the event. block_menu is set for EVERY kind (enter/exit included); on any abort,
-    -- general_release() feeds synthetic 0x052s so the box isn't left stuck mid-menu.
     if (state.block_menu) then
         e.blocked = true;
     end
