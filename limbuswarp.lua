@@ -1,7 +1,7 @@
 addon.name    = 'limbuswarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.02';
-addon.desc    = 'Limbus and Odyssey NPC warp commands.';
+addon.version = '.03';
+addon.desc    = 'Limbus, Odyssey, and Sortie NPC warp commands.';
 
 require('common');
 local chat = require('chat');
@@ -19,13 +19,19 @@ local D_ENTER_GAP      = 0.30;  -- delay between the two 0x05B packets for enter
 local D_OD_MOVE        = 1.50;  -- gap between 0x05C and the final 0x05B in Odyssey (server is slow there)
 local STAGGER_STEP     = 0.50;  -- per party-rank delay so multisent warps don't fire on the same frame
 local STAGGER_MAX      = 3.00;  -- safety cap on the stagger delay
+local D_SO_COMPLETE    = 0.50;  -- SORTIE: gap before the final 0x05B in Sortie
+local D_SO_COMPLETE_LONG = 2.00;-- SORTIE: longer gap for menu 1013 (stops casket #H1 popping early)
 
 ----------------------------------------------------------------------------------------------------
 -- Zone constants
 ----------------------------------------------------------------------------------------------------
 local ZONE_TEMENOS  = 37;
 local ZONE_APOLLYON = 38;
-local ZONE_ODYSSEY  = 298 or 279;
+local ZONE_ODYSSEY  = 298;
+-- SORTIE 1: Odyssey reports the Sheol instance as 279 and the staging area as 298;
+-- Sortie reports any of three layer ids. Membership sets drive zonekey() below.
+local ODYSSEY_ZONES = T{ [298] = true, [279] = true };
+local SORTIE_ZONES  = T{ [133] = true, [189] = true, [275] = true };
 
 ----------------------------------------------------------------------------------------------------
 -- NPC name sets per action
@@ -35,6 +41,11 @@ local NPC_ENTER      = T{ ['Swirling Vortex'] = true };
 local NPC_EXIT       = T{ ['Radiant Aureole'] = true };
 local NPC_OD_CONFLUX = T{ ['Veridical Conflux'] = true };  -- 'port' (paired-conflux warp)
 local NPC_OD_TRANS   = T{ ['Translocator'] = true };       -- '1/2/3' (translocator warp)
+-- SORTIE 2: name-substring sets per sub-command (routing itself is driven by the live menu id).
+local NPC_SO_DEVICE = T{ ['Diaphanous Device'] = true };
+local NPC_SO_PORT   = T{ ['Diaphanous Bitzer'] = true, ['Diaphanous Gadget'] = true };
+local NPC_SO_AMINON = T{ ['Diaphanous Gadget'] = true };
+local NPC_SO_REPOP  = T{ ['Diaphanous Device'] = true, ['Diaphanous Bitzer'] = true };
 
 ----------------------------------------------------------------------------------------------------
 -- Destination data (parsed verbatim from superwarp/map/limbus.lua)
@@ -143,6 +154,38 @@ local DEST = {
     },
 };
 
+-- SORTIE 3: destination coords copied verbatim from superwarp/map/sortie.lua.
+--   x/y/z are passed straight to p_zone_move (which reorders to packet X/Z/Y);
+--   opt = superwarp 'unknown1', u2 = 'unknown2', h = heading. The live captured menu id
+--   (not any per-row menu label) drives the packets, so no menu field is stored here.
+DEST.sortie = {
+    device_  = { x=-836.00006103516, y=-20,               z=-178.00001525879, h=0,   opt=1, u2=1, name='Device' },
+    device_a = { x=-460.00003051758, y=96.000007629395,   z=-150,             h=63,  opt=2, u2=1, name='Device #A' },
+    device_b = { x=-344.00003051758, y=-20,               z=-150,             h=127, opt=3, u2=1, name='Device #B' },
+    device_c = { x=-460.00003051758, y=-136,              z=-150,             h=191, opt=4, u2=1, name='Device #C' },
+    device_d = { x=-576,             y=-20,               z=-150,             h=0,   opt=5, u2=1, name='Device #D' },
+    gadget_a = { x=-900.00006103516, y=416.00003051758,   z=-200.00001525879, h=63,  opt=1, u2=1, name='Gadget #A' },
+    gadget_b = { x=-24.000001907349, y=420.00003051758,   z=-200.00001525879, h=127, opt=2, u2=1, name='Gadget #B' },
+    gadget_c = { x=-20,              y=-456.00003051758,  z=-200.00001525879, h=191, opt=3, u2=1, name='Gadget #C' },
+    gadget_d = { x=-896.00006103516, y=-460.00003051758,  z=-200.00001525879, h=0,   opt=4, u2=1, name='Gadget #D' },
+    gadget_  = { x=624,              y=-620,              z=100.00000762939,  h=0,   opt=1, u2=1, name='Gadget' },
+    gadget_e = { x=280,              y=276,               z=70,               h=63,  opt=5, u2=1, name='Gadget #E' },
+    gadget_f = { x=876.00006103516,  y=280,               z=70,               h=127, opt=6, u2=1, name='Gadget #F' },
+    gadget_g = { x=880.00006103516,  y=-316,              z=70,               h=191, opt=7, u2=1, name='Gadget #G' },
+    gadget_h = { x=284,              y=-320.00,           z=70,               h=0,   opt=8, u2=1, name='Gadget #H' },
+    gadget_q = { x=186.50001525879,  y=-20,               z=60.000003814697,  h=255, opt=1, u2=1, name='Gadget #?' },
+    aminon_  = { x=184.00001525879,  y=-660.00006103516,  z=100.00000762939,  h=0,   opt=1, u2=1, name='Aminon (Normal)' },
+    aminon_h = { x=184.00001525879,  y=-660.00006103516,  z=100.00000762939,  h=0,   opt=2, u2=1, name='Aminon (Hard)' },
+    bitzer_a = { x=-460.00003051758, y=35.5,              z=-140,             h=191, opt=5, u2=1, name='Bitzer #A' },
+    bitzer_b = { x=-404.50003051758, y=-20,               z=-140,             h=0,   opt=6, u2=1, name='Bitzer #B' },
+    bitzer_c = { x=-460.00003051758, y=-75.5,             z=-140,             h=63,  opt=7, u2=1, name='Bitzer #C' },
+    bitzer_d = { x=-515.5,           y=-20,               z=-140,             h=127, opt=8, u2=1, name='Bitzer #D' },
+    bitzer_e = { x=580,              y=31.500001907349,   z=100.00000762939,  h=191, opt=1, u2=1, name='Bitzer #E' },
+    bitzer_f = { x=631.5,            y=-20,               z=100.00000762939,  h=0,   opt=2, u2=1, name='Bitzer #F' },
+    bitzer_g = { x=580,              y=-71.5,             z=100.00000762939,  h=63,  opt=3, u2=1, name='Bitzer #G' },
+    bitzer_h = { x=528.5,            y=-20,               z=100.00000762939,  h=127, opt=4, u2=1, name='Bitzer #H' },
+};
+
 ----------------------------------------------------------------------------------------------------
 -- Relative-step maps (current menu id -> destination floor key), parsed from superwarp logic
 ----------------------------------------------------------------------------------------------------
@@ -186,6 +229,23 @@ local OD_CONFLUX_PAIR = {
 -- Translocators are picked explicitly with /od 1|2|3.
 local OD_TRANS = { [1]='T1', [2]='T2', [3]='T3' };
 
+-- SORTIE 4: routing keyed on the live menu id (+ origination for the gadget hub).
+local SO_BITZER_PAIR = {
+    [1010]='bitzer_e',[1011]='bitzer_f',[1012]='bitzer_g',[1013]='bitzer_h',
+    [1014]='bitzer_a',[1015]='bitzer_b',[1016]='bitzer_c',[1017]='bitzer_d',
+};
+local SO_GADGET_BY_ORIG = {
+    [1]='gadget_a',[2]='gadget_b',[3]='gadget_c',[4]='gadget_d',
+    [10]='gadget_e',[11]='gadget_f',[12]='gadget_g',[13]='gadget_h',
+};
+local SO_DEVICE_BY_ARG = {
+    s='device_', a='device_a', b='device_b', c='device_c', d='device_d',
+};
+-- SORTIE: each device's own menu id, for the "already at that location" guard (superwarp parity).
+local SO_DEVICE_MENU = {
+    device_=1000, device_a=1001, device_b=1002, device_c=1003, device_d=1004,
+};
+
 ----------------------------------------------------------------------------------------------------
 -- State
 ----------------------------------------------------------------------------------------------------
@@ -197,6 +257,8 @@ local state = {
     npc_id      = nil,      -- live NPC server id from the menu packet
     npc_index   = nil,      -- live NPC target index from the menu packet
     block_menu  = false,    -- block the NPC menu packet (floor warps only) so the client UI doesn't fight the injected sequence
+    so_orig     = nil,      -- SORTIE 5: Menu Parameters byte 0x08 (gadget-hub origination)
+    so_param_c  = nil,      -- SORTIE 5: Menu Parameters byte 0x0C (Aminon difficulty + repop bits)
 };
 
 ----------------------------------------------------------------------------------------------------
@@ -212,7 +274,8 @@ end
 local function zonekey(zone)
     if (zone == ZONE_APOLLYON) then return 'apollyon'; end
     if (zone == ZONE_TEMENOS) then return 'temenos'; end
-    if (zone == ZONE_ODYSSEY) then return 'odyssey'; end
+    if (ODYSSEY_ZONES[zone]) then return 'odyssey'; end  -- FIX: accept Sheol (279) as well as staging (298)
+    if (SORTIE_ZONES[zone]) then return 'sortie'; end    -- SORTIE 13
     return nil;
 end
 
@@ -262,7 +325,8 @@ end
 
 -- Find the nearest valid NPC whose name contains a key in 'nameset', within SEARCH_RANGE.
 -- Returns id, index, name | nil
-local function find_npc(nameset)
+local function find_npc(nameset, range)
+    range = range or SEARCH_RANGE;  -- SORTIE FIX: callers may pass a wider radius
     local ent  = AshitaCore:GetMemoryManager():GetEntity();
     local pidx = player_index();
     if (pidx == nil or pidx == 0) then return nil; end
@@ -278,20 +342,18 @@ local function find_npc(nameset)
         if (sid ~= nil and sid ~= 0) then
             local name = ent:GetName(i);
             if (name ~= nil and #name > 0) then
-                name = name:gsub('%z.*$', '');         -- trim at first null
-
                 for key, _ in pairs(nameset) do
-                    -- If the name contains the key (e.g., "Translocator #3" contains "Translocator")
+                    -- OPT 1: find() matches from position 1, so the raw (still null-terminated)
+                    -- name works without trimming; only the matched best_name is cleaned.
                     if (name:find(key, 1, true)) then
                         local dx = ent:GetLocalPositionX(i) - px;
                         local dy = ent:GetLocalPositionY(i) - py;
                         local dz = ent:GetLocalPositionZ(i) - pz;
                         local d  = math.sqrt(dx*dx + dy*dy + dz*dz);
-                        if (d <= SEARCH_RANGE and (best_d == nil or d < best_d)) then
-                            best_id, best_index, best_name, best_d = sid, i, name, d;
+                        if (d <= range and (best_d == nil or d < best_d)) then
+                            best_id, best_index, best_name, best_d = sid, i, (name:gsub('%z.*$', '')), d;
                         end
-                        -- Stop checking other keys once we have a match for this NPC
-                        break; 
+                        break;  -- one match per NPC is enough
                     end
                 end
             end
@@ -299,8 +361,7 @@ local function find_npc(nameset)
     end
     return best_id, best_index, best_name;
 end
-
-----------------------------------------------------------------------------------------------------
+-------------------------------------------------------------------------------------------
 -- Packet construction
 --   Ashita's AddOutgoingPacket takes the FULL packet (4-byte header included) as a byte table.
 --   Header word = (id & 0x1FF) | (size_in_dwords << 9); the sync bytes are left 0 for the client.
@@ -328,8 +389,9 @@ local function p_poke(npc_id, npc_index)
 end
 
 -- 0x05B : event option / dialogue response
-local function p_event_option(npc_id, npc_index, zone, menu, opt, automated)
-    inject_out(0x05B, 'IHHHBBHH', npc_id, opt, 0, npc_index, automated and 1 or 0, 0, zone, menu);
+local function p_event_option(npc_id, npc_index, zone, menu, opt, automated, u1)
+    -- SORTIE 6: u1 (_unknown1) defaults to 0; the repop-cancel packet needs 16384.
+    inject_out(0x05B, 'IHHHBBHH', npc_id, opt, u1 or 0, npc_index, automated and 1 or 0, 0, zone, menu);
 end
 
 -- 0x05C : same-zone move request (carries the arrival position + heading)
@@ -343,6 +405,15 @@ local function general_release()
     local pm = AshitaCore:GetPacketManager();
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 });
+end
+
+-- OPT 2: single abort path for run_warp. warn + clear busy; release=true also feeds
+-- synthetic 0x052s (use when a menu was opened/blocked). NPC-not-found and timeout
+-- paths pass false, since no menu was ever blocked there.
+local function abort(msg, release)
+    warn(msg);
+    if (release) then general_release(); end
+    state.busy = false;
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -384,10 +455,9 @@ local function run_warp(plan)
 
     ashita.tasks.once(stagger_delay(), function()
         -- 1) Find the NPC.
-        local id, index, name = find_npc(plan.names);
+        local id, index, name = find_npc(plan.names, plan.range);  -- SORTIE FIX
         if (id == nil) then
-            warn('No usable NPC within range. Stand next to the vortex/conflux.');
-            state.busy = false;
+            abort('No usable NPC within range. Stand next to ' .. (plan.what or 'the vortex/conflux') .. '.', false);
             return;
         end
 
@@ -396,6 +466,7 @@ local function run_warp(plan)
         state.poke_id    = id;
         state.block_menu = true;
         state.menu_id, state.npc_id, state.npc_index = nil, nil, nil;
+        state.so_orig, state.so_param_c = nil, nil;  -- SORTIE 8
 
         local waited, repoked = 0, false;
         p_poke(id, index);
@@ -410,8 +481,7 @@ local function run_warp(plan)
 
         if (state.awaiting) then
             state.awaiting = false;
-            warn('Timed out waiting for the NPC menu. Try again.');
-            state.busy = false;
+            abort('Timed out waiting for the NPC menu. Try again.', false);
             return;
         end
 
@@ -433,9 +503,7 @@ local function run_warp(plan)
         -- 4) Floor warps need a resolved destination from the live menu id.
         local zk = zonekey(zone);
         if (zk == nil) then
-            warn('Not inside Limbus.');
-            general_release();
-            state.busy = false;
+            abort('Not inside Limbus.', true);
             return;
         end
 
@@ -443,40 +511,30 @@ local function run_warp(plan)
         if (plan.kind == 'od_conflux' or plan.kind == 'od_trans') then
             local sheol = odyssey_sheol(nid);
             if (sheol == nil) then
-                warn('Could not identify the Sheol from NPC id ' .. tostring(nid) .. '.');
-                general_release();
-                state.busy = false;
+                abort('Could not identify the Sheol from NPC id ' .. tostring(nid) .. '.', true);
                 return;
             end
             local dtab = DEST.odyssey[sheol];
             local dest;
             if (plan.kind == 'od_conflux') then
                 if (menu < 1000 or menu > 1011) then
-                    warn('Stand at a Veridical Conflux to use port.');
-                    general_release();
-                    state.busy = false;
+                    abort('Stand at a Veridical Conflux to use port.', true);
                     return;
                 end
                 dest = dtab[OD_CONFLUX_PAIR[menu] or ''];
             else
                 if (menu < 1020 or menu > 1022) then
-                    warn('Stand at a Translocator to warp 1/2/3.');
-                    general_release();
-                    state.busy = false;
+                    abort('Stand at a Translocator to warp 1/2/3.', true);
                     return;
                 end
                 dest = dtab[OD_TRANS[plan.tnum] or ''];
             end
             if (dest == nil) then
-                warn('No such destination in Sheol ' .. sheol:upper() .. '.');
-                general_release();
-                state.busy = false;
+                abort('No such destination in Sheol ' .. sheol:upper() .. '.', true);
                 return;
             end
             if (dest.menu == menu) then
-                warn('Already at ' .. dest.name .. '.');
-                general_release();
-                state.busy = false;
+                abort('Already at ' .. dest.name .. '.', true);
                 return;
             end
             -- Odyssey sequence differs from Limbus: no 0x05B view-options step, and a
@@ -493,19 +551,123 @@ local function run_warp(plan)
             return;
         end
 
+        -- SORTIE 9: Sortie warps (device / smart port / Aminon difficulty / repop).
+        --   Destination is resolved from the live menu id, plus origination/difficulty read
+        --   from the menu packet's Menu Parameters (state.so_orig / state.so_param_c).
+        if (plan.kind == 'so_device' or plan.kind == 'so_port'
+            or plan.kind == 'so_aminon' or plan.kind == 'so_repop') then
+            if (not SORTIE_ZONES[zone]) then
+                abort('Not inside Sortie.', true);
+                return;
+            end
+            local orig = state.so_orig;
+            local pc   = state.so_param_c or 0;
+
+            -- repop: rematerialize monsters (devices 1001-1004, basement bitzers 1014-1017).
+            if (plan.kind == 'so_repop') then
+                local dev = (menu >= 1001 and menu <= 1004);
+                local bas = (menu >= 1014 and menu <= 1017);
+                if (not dev and not bas) then
+                    abort('Rematerialize only works at devices or basement bitzers.', true);
+                    return;
+                end
+                -- VERIFY: device checks bit37 (0x20), basement bitzer checks bit36 (0x10); both in byte 0x0C.
+                local avail;
+                if (dev) then avail = (bit.band(pc, 0x20) == 0);
+                else          avail = (bit.band(pc, 0x10) == 0); end
+                if (not avail) then
+                    warn('Rematerialization is not possible yet.');
+                    p_event_option(nid, nidx, zone, menu, 0, false, 16384);  -- cancel menu
+                    ashita.tasks.once(1.0, function() state.busy = false; end);
+                    return;
+                end
+                log('Rematerializing monsters...');
+                p_event_option(nid, nidx, zone, menu, dev and 6 or 9, false);
+                coroutine.sleep(D_AFTER_OPTIONS);
+                p_update_request(player_index());
+                ashita.tasks.once(2.0, function() state.busy = false; end);
+                return;
+            end
+
+            -- Resolve the destination key for device / aminon / port.
+            local dkey, spawn_trigger;
+            if (plan.kind == 'so_device') then
+                if (menu < 1000 or menu > 1004) then
+                    abort('Stand at a Diaphanous Device to use the device command.', true);
+                    return;
+                end
+                dkey = plan.dkey;
+                if (SO_DEVICE_MENU[dkey] == menu) then  -- SORTIE: already-at-location guard
+                    abort('Already at ' .. (DEST.sortie[dkey] and DEST.sortie[dkey].name or 'that device') .. '.', true);
+                    return;
+                end
+            elseif (plan.kind == 'so_aminon') then
+                if (menu ~= 1022) then
+                    abort('Use normal/hard at Aminon\'s gadget.', true);
+                    return;
+                end
+                dkey = (plan.diff == 'hard') and 'aminon_h' or 'aminon_';
+            else -- so_port
+                if (menu >= 1000 and menu <= 1004) then
+                    abort('Use the device command for devices.', true);
+                    return;
+                elseif (menu >= 1010 and menu <= 1017) then
+                    dkey = SO_BITZER_PAIR[menu];
+                    spawn_trigger = (menu >= 1010 and menu <= 1013);  -- basement bitzers fire a spawn trigger
+                elseif (menu >= 1005 and menu <= 1008) or (menu >= 1018 and menu <= 1021) then
+                    dkey = 'gadget_';                  -- every gadget warps to the single hub
+                elseif (menu == 1009) then
+                    if (orig == nil or SO_GADGET_BY_ORIG[orig] == nil) then
+                        abort('Could not tell which gadget you came from.', true);
+                        return;
+                    end
+                    dkey = SO_GADGET_BY_ORIG[orig];    -- hub -> the gadget you arrived from
+                elseif (menu == 1023 and orig == 14) then
+                    dkey = 'gadget_q';
+                elseif (menu == 1022) then
+                    if (pc == 0) then dkey = 'aminon_';
+                    elseif (pc == 2) then dkey = 'aminon_h';
+                    else
+                        abort('Set difficulty first with normal/hard.', true);
+                        return;
+                    end
+                end
+            end
+
+            local dest = dkey and DEST.sortie[dkey];
+            if (dest == nil) then
+                abort('Could not resolve a Sortie destination from menu ' .. tostring(menu) .. '.', true);
+                return;
+            end
+
+            -- Fire the Sortie sequence: 0x016 / 0x05B(100) / 0x05C / 0x05B(101) / final 0x05B.
+            log('Warping to ' .. dest.name .. '.');
+            p_update_request(player_index());
+            coroutine.sleep(D_AFTER_UPDATE);
+            p_event_option(nid, nidx, zone, menu, 100, true);
+            coroutine.sleep(D_AFTER_OPTIONS);
+            p_zone_move(nid, nidx, zone, menu, dest);
+            coroutine.sleep(D_AFTER_MOVE);
+            p_event_option(nid, nidx, zone, menu, 101, true);
+            coroutine.sleep((menu == 1013) and D_SO_COMPLETE_LONG or D_SO_COMPLETE);
+            if (spawn_trigger) then
+                p_event_option(nid, nidx, zone, menu, dest.opt, false);  -- VERIFY: basement-bitzer spawn trigger uses 'unknown1'
+            else
+                p_event_option(nid, nidx, zone, menu, 101, false);
+            end
+            ashita.tasks.once(2.0, function() state.busy = false; end);
+            return;
+        end
+
         local dest;
         if (plan.kind == 'direct') then
             dest = DEST[zk][plan.key];
             if (dest == nil) then
-                warn('Unknown floor for this zone: ' .. tostring(plan.key));
-                general_release();
-                state.busy = false;
+                abort('Unknown floor for this zone: ' .. tostring(plan.key), true);
                 return;
             end
             if (not cross_tower_ok(zone, menu, dest.menu)) then
-                warn('Cannot warp to other towers from here (return to the entrance first).');
-                general_release();
-                state.busy = false;
+                abort('Cannot warp to other towers from here (return to the entrance first).', true);
                 return;
             end
         else -- 'port' / 'back'
@@ -513,17 +675,13 @@ local function run_warp(plan)
             local key  = mapp and mapp[menu];
             dest = key and DEST[zk][key];
             if (dest == nil) then
-                warn('Could not resolve the ' .. plan.kind .. ' destination from menu ' .. tostring(menu) .. '.');
-                general_release();
-                state.busy = false;
+                abort('Could not resolve the ' .. plan.kind .. ' destination from menu ' .. tostring(menu) .. '.', true);
                 return;
             end
         end
 
         if (dest.menu == menu) then
-            warn('Already at ' .. dest.name .. '.');
-            general_release();
-            state.busy = false;
+            abort('Already at ' .. dest.name .. '.', true);
             return;
         end
 
@@ -555,6 +713,12 @@ local function show_help()
     log('  port            - warp to the paired Conflux (the other side)');
     log('  1 | 2 | 3       - warp to Translocator #1/#2/#3 in this Sheol');
     log('  reset           - forcefully reset the addon state if it gets stuck');
+    log('Sortie commands (/so or /sortie):');
+    log('  port            - smart warp (gadget hub <-> gadget, bitzer pair, Aminon)');
+    log('  device <s|a|b|c|d> - warp to a Diaphanous Device');
+    log('  normal | hard   - set Aminon difficulty (at Aminon\'s gadget)');
+    log('  repop           - rematerialize monsters (devices / basement bitzers)');
+    log('  reset           - forcefully reset the addon state if it gets stuck');
 end
 
 local function resolve_direct_key(zone, token)
@@ -569,30 +733,19 @@ end
 
 ashita.events.register('command', 'command_cb', function(e)
     local args = e.command:args();
-    if (#args == 0 or not args[1]:any('/lb', '/limbus', '/od', '/odyssey')) then
+    if (#args == 0 or not args[1]:any('/lb', '/limbus', '/od', '/odyssey', '/so', '/sortie')) then
         return;
     end
     e.blocked = true;
     local is_od = args[1]:any('/od', '/odyssey');
+    local is_so = args[1]:any('/so', '/sortie');  -- SORTIE 10
 
     if (#args < 2 or args[2]:any('help', '?')) then
         show_help();
         return;
     end
 
-    if (state.busy) then
-        warn('A warp is already in progress.');
-        return;
-    end
-
-    local sub  = args[2]:lower();
-	
-	if (#args < 2 or args[2]:any('help', '?')) then
-        show_help();
-        return;
-    end
-
-    local sub  = args[2]:lower();
+    local sub = args[2]:lower();
 
     if (sub == 'reset') then
         state.busy       = false;
@@ -602,10 +755,9 @@ ashita.events.register('command', 'command_cb', function(e)
         state.npc_id     = nil;
         state.npc_index  = nil;
         state.block_menu = false;
-        
-        -- Fire the synthetic menu-release packets so your client UI unfreezes
-        general_release();
-        
+        state.so_orig    = nil;   -- SORTIE 11
+        state.so_param_c = nil;   -- SORTIE 11
+        general_release();        -- synthetic menu-release packets so the client UI unfreezes
         log('State reset. Menu locks cleared.');
         return;
     end
@@ -615,8 +767,6 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
 
-    local zone = player_zone();
-	
     local zone = player_zone();
 
     if (is_od) then
@@ -637,9 +787,47 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
 
-    -- /lb from here. If we are standing in Odyssey, redirect.
+    -- SORTIE 12: Sortie dispatch.
+    if (is_so) then
+        if (zonekey(zone) ~= 'sortie') then
+            warn('Not inside Sortie.');
+            return;
+        end
+        if (sub == 'port' or sub == 'p') then
+            run_warp({ kind = 'so_port', names = NPC_SO_PORT, range = SEARCH_RANGE_SO, what = 'a Diaphanous Gadget or Bitzer (port is in-sector, not the device floor)' });
+            return;
+        end
+        if (sub == 'device' or sub == 'dev' or sub == 'd') then
+            local a = args[3];
+            a = a and a:lower() or 's';
+            if (a:sub(1, 1) == '#') then a = a:sub(2); end
+            local dkey = SO_DEVICE_BY_ARG[a];
+            if (dkey == nil) then
+                warn('Device must be s, a, b, c, or d.');
+                return;
+            end
+            run_warp({ kind = 'so_device', dkey = dkey, names = NPC_SO_DEVICE, range = SEARCH_RANGE_SO, what = 'a Diaphanous Device' });
+            return;
+        end
+        if (sub == 'normal' or sub == 'hard') then
+            run_warp({ kind = 'so_aminon', diff = sub, names = NPC_SO_AMINON, range = SEARCH_RANGE_SO, what = 'Aminon\'s Diaphanous Gadget' });
+            return;
+        end
+        if (sub == 'repop' or sub == 'remat') then
+            run_warp({ kind = 'so_repop', names = NPC_SO_REPOP, range = SEARCH_RANGE_SO, what = 'a Diaphanous Device or basement Bitzer' });
+            return;
+        end
+        warn('Sortie: use port, device <s/a/b/c/d>, normal, hard, or repop.');
+        return;
+    end
+
+    -- /lb from here. If we are standing in Odyssey or Sortie, redirect.
     if (zonekey(zone) == 'odyssey') then
         warn('You are in Odyssey. Use /od commands.');
+        return;
+    end
+    if (zonekey(zone) == 'sortie') then  -- SORTIE 12
+        warn('You are in Sortie. Use /so commands.');
         return;
     end
 
@@ -687,8 +875,8 @@ end);
 
 ----------------------------------------------------------------------------------------------------
 -- Capture the NPC menu packet (0x032 / 0x034) while awaiting a poke response.
---   The packet is NOT blocked; the client opens the menu briefly and our injected option
---   packets resolve it. This avoids leaving the client "stuck in menu" on any failure.
+--   The menu IS blocked (block_menu is set for every warp) so the client's own UI
+--   doesn't fight our injected option/move packets; aborts call general_release().
 ----------------------------------------------------------------------------------------------------
 ashita.events.register('packet_in', 'packet_in_cb', function(e)
     if (not state.awaiting) then return; end
@@ -697,25 +885,31 @@ ashita.events.register('packet_in', 'packet_in_cb', function(e)
     local data = e.data_modified;
     local npc_id = struct.unpack('I', data, 0x04 + 1);  -- NPC server id (both packets)
 
-    local npc_index, menu_id;
+    local npc_index, menu_id, so_orig, so_param_c;
     if (e.id == 0x032) then
         npc_index = struct.unpack('H', data, 0x08 + 1);
         menu_id   = struct.unpack('H', data, 0x0C + 1);
     else -- 0x034
-        npc_index = struct.unpack('H', data, 0x28 + 1);
-        menu_id   = struct.unpack('H', data, 0x2C + 1);
+        npc_index  = struct.unpack('H', data, 0x28 + 1);
+        menu_id    = struct.unpack('H', data, 0x2C + 1);
+        -- Menu Parameters is a 32-byte blob at 0x08
+        so_orig    = struct.unpack('B', data, 0x08 + 1);  -- byte 1: gadget-hub origination
+        so_param_c = struct.unpack('B', data, 0x0C + 1);  -- byte 5: Aminon difficulty (0/1/2) + repop bits 0x10/0x20
     end
 
     -- Only accept the menu from the NPC we actually poked.
     if (state.poke_id ~= nil and npc_id ~= state.poke_id) then return; end
 
-    state.npc_id    = npc_id;
-    state.npc_index = npc_index;
-    state.menu_id   = menu_id;
-    state.awaiting  = false;
+    state.npc_id     = npc_id;
+    state.npc_index  = npc_index;
+    state.menu_id    = menu_id;
+    state.so_orig    = so_orig;     -- SORTIE 7 (nil for 0x032 menus, which carry no parameters)
+    state.so_param_c = so_param_c;  -- SORTIE 7
+    state.awaiting   = false;
 
-    -- For floor warps, suppress the client's own menu so only our injected
-    -- option/move packets drive the event (enter/exit are left unblocked).
+    -- Suppress the client's own menu so only our injected option/move packets drive
+    -- the event. block_menu is set for EVERY kind (enter/exit included); on any abort,
+    -- general_release() feeds synthetic 0x052s so the box isn't left stuck mid-menu.
     if (state.block_menu) then
         e.blocked = true;
     end
