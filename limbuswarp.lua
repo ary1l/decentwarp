@@ -97,7 +97,6 @@ local DEST = {
     odyssey = {
         -- Sheol A/B/C share menu ids 1000-1011 (confluxes) and 1020-1022 (translocators);
         -- the active Sheol is identified at runtime from the NPC server id (see odyssey_sheol).
-        -- opt = superwarp 'unknown1'; u2 = 'unknown2' (always 1). Coords copied by label, not order.
         a = {
             C1  = { menu=1000, x=166.00001525879,  z=30.000001907349, y=220.00001525879,  h=0,   opt=2,  u2=1, name='Sheol A Conflux #1' },
             C2  = { menu=1001, x=-86.000007629395, z=0,               y=-660.00006103516, h=127, opt=1,  u2=1, name='Sheol A Conflux #2' },
