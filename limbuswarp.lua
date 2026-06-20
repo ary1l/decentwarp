@@ -1,6 +1,6 @@
 addon.name    = 'limbuswarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '1.2';
+addon.version = '.02';
 addon.desc    = 'Limbus and Odyssey NPC warp commands.';
 
 require('common');
@@ -25,7 +25,7 @@ local STAGGER_MAX      = 3.00;  -- safety cap on the stagger delay
 ----------------------------------------------------------------------------------------------------
 local ZONE_TEMENOS  = 37;
 local ZONE_APOLLYON = 38;
-local ZONE_ODYSSEY  = 298;  -- Walk of Echoes [P1]
+local ZONE_ODYSSEY  = 298 or 279;
 
 ----------------------------------------------------------------------------------------------------
 -- NPC name sets per action
@@ -97,6 +97,7 @@ local DEST = {
     odyssey = {
         -- Sheol A/B/C share menu ids 1000-1011 (confluxes) and 1020-1022 (translocators);
         -- the active Sheol is identified at runtime from the NPC server id (see odyssey_sheol).
+        -- opt = superwarp 'unknown1'; u2 = 'unknown2' (always 1). Coords copied by label, not order.
         a = {
             C1  = { menu=1000, x=166.00001525879,  z=30.000001907349, y=220.00001525879,  h=0,   opt=2,  u2=1, name='Sheol A Conflux #1' },
             C2  = { menu=1001, x=-86.000007629395, z=0,               y=-660.00006103516, h=127, opt=1,  u2=1, name='Sheol A Conflux #2' },
@@ -278,8 +279,7 @@ local function find_npc(nameset)
             local name = ent:GetName(i);
             if (name ~= nil and #name > 0) then
                 name = name:gsub('%z.*$', '');         -- trim at first null
-                
-                -- NEW: Check if the current NPC name CONTAINS any of our key strings
+
                 for key, _ in pairs(nameset) do
                     -- If the name contains the key (e.g., "Translocator #3" contains "Translocator")
                     if (name:find(key, 1, true)) then
@@ -394,7 +394,7 @@ local function run_warp(plan)
         -- 2) Poke and await the menu.
         state.awaiting   = true;
         state.poke_id    = id;
-        state.block_menu = (plan.kind ~= 'enter' and plan.kind ~= 'exit');
+        state.block_menu = true;
         state.menu_id, state.npc_id, state.npc_index = nil, nil, nil;
 
         local waited, repoked = 0, false;
@@ -423,7 +423,7 @@ local function run_warp(plan)
             log((plan.kind == 'enter') and 'Entering Limbus...' or 'Exiting Limbus...');
             p_update_request(player_index());
             coroutine.sleep(D_AFTER_UPDATE);
-            p_event_option(nid, nidx, zone, menu, 0, true);
+            p_event_option(nid, nidx, zone, menu, 1, true);
             coroutine.sleep(D_ENTER_GAP);
             p_event_option(nid, nidx, zone, menu, 1, false);
             ashita.tasks.once(2.0, function() state.busy = false; end);
@@ -439,7 +439,7 @@ local function run_warp(plan)
             return;
         end
 
-        -- Odyssey: detect the Sheol from the NPC id, then resolve within it.
+        -- Odyssey: detect sheol from the NPC id, then resolve within it.
         if (plan.kind == 'od_conflux' or plan.kind == 'od_trans') then
             local sheol = odyssey_sheol(nid);
             if (sheol == nil) then
@@ -550,9 +550,11 @@ local function show_help()
     log('  port            - advance one floor (or to the entrance off a tower)');
     log('  back            - retreat one floor');
     log('  <floor>         - direct: e.g. nw1, se3, n7, c4, cn, e (entrance)');
+    log('  reset           - forcefully reset the addon state if it gets stuck');
     log('Odyssey commands (/od or /odyssey):');
     log('  port            - warp to the paired Conflux (the other side)');
     log('  1 | 2 | 3       - warp to Translocator #1/#2/#3 in this Sheol');
+    log('  reset           - forcefully reset the addon state if it gets stuck');
 end
 
 local function resolve_direct_key(zone, token)
@@ -584,6 +586,37 @@ ashita.events.register('command', 'command_cb', function(e)
     end
 
     local sub  = args[2]:lower();
+	
+	if (#args < 2 or args[2]:any('help', '?')) then
+        show_help();
+        return;
+    end
+
+    local sub  = args[2]:lower();
+
+    if (sub == 'reset') then
+        state.busy       = false;
+        state.awaiting   = false;
+        state.poke_id    = nil;
+        state.menu_id    = nil;
+        state.npc_id     = nil;
+        state.npc_index  = nil;
+        state.block_menu = false;
+        
+        -- Fire the synthetic menu-release packets so your client UI unfreezes
+        general_release();
+        
+        log('State reset. Menu locks cleared.');
+        return;
+    end
+
+    if (state.busy) then
+        warn('A warp is already in progress.');
+        return;
+    end
+
+    local zone = player_zone();
+	
     local zone = player_zone();
 
     if (is_od) then
