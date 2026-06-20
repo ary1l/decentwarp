@@ -9,8 +9,8 @@ local chat = require('chat');
 ----------------------------------------------------------------------------------------------------
 -- Tunables
 ----------------------------------------------------------------------------------------------------
-local SEARCH_RANGE     = 6.0;   -- yalms; vortices are clustered, so keep this tight
-local SEARCH_RANGE_SO  = 20.0;  -- SORTIE: devices/gadgets/bitzers are spread out, so reach wider
+local SEARCH_RANGE     = 6.0;
+local SEARCH_RANGE_SO  = 20.0;  
 local POKE_TIMEOUT     = 3.0;   -- seconds to wait for the NPC menu after poking
 local POKE_POLL        = 0.1;   -- poll interval while awaiting the menu
 local D_AFTER_UPDATE   = 0.10;  -- delay after the 0x016 update request
