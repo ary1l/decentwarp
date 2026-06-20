@@ -28,8 +28,6 @@ local D_SO_COMPLETE_LONG = 2.00;-- SORTIE: longer gap for menu 1013 (stops caske
 local ZONE_TEMENOS  = 37;
 local ZONE_APOLLYON = 38;
 local ZONE_ODYSSEY  = 298;
--- SORTIE 1: Odyssey reports the Sheol instance as 279 and the staging area as 298;
--- Sortie reports any of three layer ids. Membership sets drive zonekey() below.
 local ODYSSEY_ZONES = T{ [298] = true, [279] = true };
 local SORTIE_ZONES  = T{ [133] = true, [189] = true, [275] = true };
 
@@ -41,7 +39,6 @@ local NPC_ENTER      = T{ ['Swirling Vortex'] = true };
 local NPC_EXIT       = T{ ['Radiant Aureole'] = true };
 local NPC_OD_CONFLUX = T{ ['Veridical Conflux'] = true };  -- 'port' (paired-conflux warp)
 local NPC_OD_TRANS   = T{ ['Translocator'] = true };       -- '1/2/3' (translocator warp)
--- SORTIE 2: name-substring sets per sub-command (routing itself is driven by the live menu id).
 local NPC_SO_DEVICE = T{ ['Diaphanous Device'] = true };
 local NPC_SO_PORT   = T{ ['Diaphanous Bitzer'] = true, ['Diaphanous Gadget'] = true };
 local NPC_SO_AMINON = T{ ['Diaphanous Gadget'] = true };
@@ -106,9 +103,6 @@ local DEST = {
         CN   = { menu=1026, x=-540, z=-2.3800001144409, y=-584, h=191, opt=51, u2=1, name='Temenos CN' },
     },
     odyssey = {
-        -- Sheol A/B/C share menu ids 1000-1011 (confluxes) and 1020-1022 (translocators);
-        -- the active Sheol is identified at runtime from the NPC server id (see odyssey_sheol).
-        -- opt = superwarp 'unknown1'; u2 = 'unknown2' (always 1). Coords copied by label, not order.
         a = {
             C1  = { menu=1000, x=166.00001525879,  z=30.000001907349, y=220.00001525879,  h=0,   opt=2,  u2=1, name='Sheol A Conflux #1' },
             C2  = { menu=1001, x=-86.000007629395, z=0,               y=-660.00006103516, h=127, opt=1,  u2=1, name='Sheol A Conflux #2' },
@@ -154,10 +148,6 @@ local DEST = {
     },
 };
 
--- SORTIE 3: destination coords copied verbatim from superwarp/map/sortie.lua.
---   x/y/z are passed straight to p_zone_move (which reorders to packet X/Z/Y);
---   opt = superwarp 'unknown1', u2 = 'unknown2', h = heading. The live captured menu id
---   (not any per-row menu label) drives the packets, so no menu field is stored here.
 DEST.sortie = {
     device_  = { x=-836.00006103516, y=-20,               z=-178.00001525879, h=0,   opt=1, u2=1, name='Device' },
     device_a = { x=-460.00003051758, y=96.000007629395,   z=-150,             h=63,  opt=2, u2=1, name='Device #A' },
@@ -274,8 +264,8 @@ end
 local function zonekey(zone)
     if (zone == ZONE_APOLLYON) then return 'apollyon'; end
     if (zone == ZONE_TEMENOS) then return 'temenos'; end
-    if (ODYSSEY_ZONES[zone]) then return 'odyssey'; end  -- FIX: accept Sheol (279) as well as staging (298)
-    if (SORTIE_ZONES[zone]) then return 'sortie'; end    -- SORTIE 13
+    if (ODYSSEY_ZONES[zone]) then return 'odyssey'; end 
+    if (SORTIE_ZONES[zone]) then return 'sortie'; end
     return nil;
 end
 
@@ -326,7 +316,7 @@ end
 -- Find the nearest valid NPC whose name contains a key in 'nameset', within SEARCH_RANGE.
 -- Returns id, index, name | nil
 local function find_npc(nameset, range)
-    range = range or SEARCH_RANGE;  -- SORTIE FIX: callers may pass a wider radius
+    range = range or SEARCH_RANGE;
     local ent  = AshitaCore:GetMemoryManager():GetEntity();
     local pidx = player_index();
     if (pidx == nil or pidx == 0) then return nil; end
@@ -343,8 +333,6 @@ local function find_npc(nameset, range)
             local name = ent:GetName(i);
             if (name ~= nil and #name > 0) then
                 for key, _ in pairs(nameset) do
-                    -- OPT 1: find() matches from position 1, so the raw (still null-terminated)
-                    -- name works without trimming; only the matched best_name is cleaned.
                     if (name:find(key, 1, true)) then
                         local dx = ent:GetLocalPositionX(i) - px;
                         local dy = ent:GetLocalPositionY(i) - py;
@@ -407,9 +395,6 @@ local function general_release()
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 });
 end
 
--- OPT 2: single abort path for run_warp. warn + clear busy; release=true also feeds
--- synthetic 0x052s (use when a menu was opened/blocked). NPC-not-found and timeout
--- paths pass false, since no menu was ever blocked there.
 local function abort(msg, release)
     warn(msg);
     if (release) then general_release(); end
@@ -466,7 +451,7 @@ local function run_warp(plan)
         state.poke_id    = id;
         state.block_menu = true;
         state.menu_id, state.npc_id, state.npc_index = nil, nil, nil;
-        state.so_orig, state.so_param_c = nil, nil;  -- SORTIE 8
+        state.so_orig, state.so_param_c = nil, nil; 
 
         local waited, repoked = 0, false;
         p_poke(id, index);
@@ -551,9 +536,6 @@ local function run_warp(plan)
             return;
         end
 
-        -- SORTIE 9: Sortie warps (device / smart port / Aminon difficulty / repop).
-        --   Destination is resolved from the live menu id, plus origination/difficulty read
-        --   from the menu packet's Menu Parameters (state.so_orig / state.so_param_c).
         if (plan.kind == 'so_device' or plan.kind == 'so_port'
             or plan.kind == 'so_aminon' or plan.kind == 'so_repop') then
             if (not SORTIE_ZONES[zone]) then
@@ -597,7 +579,7 @@ local function run_warp(plan)
                     return;
                 end
                 dkey = plan.dkey;
-                if (SO_DEVICE_MENU[dkey] == menu) then  -- SORTIE: already-at-location guard
+                if (SO_DEVICE_MENU[dkey] == menu) then 
                     abort('Already at ' .. (DEST.sortie[dkey] and DEST.sortie[dkey].name or 'that device') .. '.', true);
                     return;
                 end
@@ -787,7 +769,6 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
 
-    -- SORTIE 12: Sortie dispatch.
     if (is_so) then
         if (zonekey(zone) ~= 'sortie') then
             warn('Not inside Sortie.');
