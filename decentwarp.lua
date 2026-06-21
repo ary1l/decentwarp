@@ -1,6 +1,6 @@
 addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.04';
+addon.version = '.06';
 addon.desc    = 'Limbus, Odyssey, and Sortie NPC warp commands.';
 
 require('common');
@@ -11,17 +11,21 @@ local chat = require('chat');
 ----------------------------------------------------------------------------------------------------
 local SEARCH_RANGE     = 6.0;
 local SEARCH_RANGE_SO  = 20.0;
-local POKE_TIMEOUT     = 3.0;   -- seconds to wait for the NPC menu after poking
+local POKE_TIMEOUT     = 3.0;   -- wait for the NPC menu after poking
 local POKE_POLL        = 0.1;   -- poll interval while awaiting the menu
-local D_AFTER_UPDATE   = 0.10;  -- delay after the 0x016 update request
-local D_AFTER_OPTIONS  = 0.20;  -- delay after the 0x05B "view options" packet
-local D_AFTER_MOVE     = 0.40;  -- delay after the 0x05C in-zone move request
-local D_ENTER_GAP      = 0.30;  -- delay between the two 0x05B packets for enter/exit
-local D_OD_MOVE        = 0.25;  -- gap between 0x05C and the final 0x05B in Odyssey (server is slow there)
-local STAGGER_STEP     = 0.50;  -- per party-rank delay so multisent warps don't fire on the same frame
-local STAGGER_MAX      = 3.00;  -- safety cap on the stagger delay
-local D_SO_COMPLETE    = 0.50;  -- SORTIE: gap before the final 0x05B in Sortie
-local D_SO_COMPLETE_LONG = 2.00;-- SORTIE: longer gap for menu 1013 (stops casket #H1 popping early)
+-- The server acks the 0x05C move and the final 0x05B completion (with a 0x05C or 0x052); those steps
+-- gate on the ack (see wait_response). The 0x016 sync and the 0x05B "view options" are NOT acked, so
+-- they keep a small fixed settle, matching superwarp's delay-only handling of them.
+local D_AFTER_UPDATE   = 0.10;  -- settle after the 0x016 update request
+local D_AFTER_OPTIONS  = 0.20;  -- settle after the 0x05B "view options" packet
+local D_ENTER_GAP      = 0.30;  -- gap between the two 0x05B packets for enter/exit
+local RESP_TIMEOUT     = 2.0;   -- ack backstop for Limbus/Sortie; only hit on a genuine miss
+local RESP_TIMEOUT_OD  = 0.5;   -- tighter ack cap for Odyssey (slow/unreliable server responses)
+local RESP_POLL        = 0.05;  -- poll interval while awaiting a server response
+local D_DONE_GRACE     = 1.0;   -- grace after the final acked step before clearing busy
+local STAGGER_STEP     = 0.50;  -- per party-rank delay so multisent warps don't fire on one frame
+local STAGGER_MAX      = 3.00;  -- cap on the stagger delay
+local D_SO_COMPLETE_LONG = 2.00;-- longer gap for Sortie menu 1013 (stops casket #H1 popping early)
 
 ----------------------------------------------------------------------------------------------------
 -- Zone constants
@@ -123,7 +127,7 @@ local DEST = {
             C1  = { menu=1000, x=700.00006103516,  z=54.000003814697, y=-644.00006103516, h=63,  opt=2,  u2=1, name='Sheol B Conflux #1' },
             C2  = { menu=1001, x=-700.00006103516, z=12.000000953674, y=-756.00006103516, h=191, opt=1,  u2=1, name='Sheol B Conflux #2' },
             C3  = { menu=1002, x=-620,             z=6.0000004768372, y=-644.00006103516, h=63,  opt=4,  u2=1, name='Sheol B Conflux #3' },
-            C4  = { menu=1003, x=180.0000152879,   z=54.000003814697, y=644.00006103516,  h=191, opt=3,  u2=1, name='Sheol B Conflux #4' },
+            C4  = { menu=1003, x=180.00001525879,  z=54.000003814697, y=644.00006103516,  h=191, opt=3,  u2=1, name='Sheol B Conflux #4' }, 
             C5  = { menu=1004, x=396.00003051758,  z=72,              y=740.00006103516,  h=127, opt=6,  u2=1, name='Sheol B Conflux #5' },
             C6  = { menu=1005, x=524,              z=17.5,            y=700.00006103516,  h=0,   opt=5,  u2=1, name='Sheol B Conflux #6' },
             C7  = { menu=1006, x=756.00006103516,  z=17.5,            y=540,              h=127, opt=8,  u2=1, name='Sheol B Conflux #7' },
@@ -241,14 +245,15 @@ local SO_DEVICE_MENU = {
 local state = {
     busy        = false,    -- a warp task is running
     awaiting    = false,    -- waiting for a menu packet after a poke
+    response_seen = false,  -- set when the server's per-step ack (0x05C/0x052) arrives during a warp
     poke_id     = nil,      -- server id of the NPC we poked
     menu_id     = nil,      -- live menu id captured from the menu packet
     npc_id      = nil,      -- live NPC server id from the menu packet
     npc_index   = nil,      -- live NPC target index from the menu packet
-    block_menu  = false,    -- block the NPC menu packet (floor warps only) so the client UI doesn't fight the injected sequence
-    local_issue = false,    -- ISSUER-LAST: true when THIS box typed the command (vs received it via Multisend relay)
-    so_orig     = nil,      -- SORTIE 5: Menu Parameters byte 0x08 (gadget-hub origination)
-    so_param_c  = nil,      -- SORTIE 5: Menu Parameters byte 0x0C (Aminon difficulty + repop bits)
+    block_menu  = false,    -- block the NPC menu packet so the client UI doesn't fight the injected sequence
+    local_issue = false,    -- true when THIS box typed the command (vs received it via Multisend relay)
+    so_orig     = nil,      -- Sortie Menu Parameters byte 0x08 (gadget-hub origination)
+    so_param_c  = nil,      -- Sortie Menu Parameters byte 0x0C (Aminon difficulty + repop bits)
     last_nid    = nil,      -- NPC server id of the last captured menu
     last_nidx   = nil,      -- NPC target index of the last captured menu
     last_menu   = nil,      -- last captured menu id
@@ -281,11 +286,10 @@ local function player_zone()
     return AshitaCore:GetMemoryManager():GetParty():GetMemberZone(0);
 end
 
--- ISSUER-LAST: Multisend injects the relayed command into EVERY box, so e.injected is true
--- everywhere and can't single out the issuer.GetForegroundWindow() is
--- system-wide, so every box reads the SAME hwnd -- only the issuer's box owns that window's
--- process id. Returns true on the box issuing command.
--- if FFI is unavailable or nothing is focused, returns false and stagger_delay() falls back to rank.
+-- Multisend injects the relayed command into EVERY box, so e.injected can't single out the issuer.
+-- GetForegroundWindow() is system-wide: every box reads the same hwnd, but only the issuer's box
+-- owns that window's process id, so a pid match identifies the box that physically typed the command.
+-- Falls back to false (-> stagger_delay uses plain rank) if FFI is unavailable or nothing is focused.
 local is_foreground;
 do
     local ok, ffi = pcall(require, 'ffi');
@@ -320,11 +324,10 @@ local function odyssey_sheol(sid)
     return nil;
 end
 
--- Stagger multisent warps: rank this character among the local party by server id and delay
--- by rank * STAGGER_STEP so the crew don't poke/resolve the NPC on the same frame.
--- ISSUER-LAST: the box that issued the command yields to everyone else -- it fires one slot past
--- the highest follower rank so its own poke lands last (solo issuer still gets 0, nobody to wait on).
--- Followers keep their server-id order. Uses only entity/party ids already proven elsewhere.
+-- Stagger multisent warps: rank this box among the local party by server id and delay by
+-- rank * STAGGER_STEP so the crew don't poke/resolve the NPC on the same frame. The issuing box
+-- yields to everyone else -- it fires one slot past the highest follower so its poke lands last
+-- (a solo issuer still gets 0). Followers keep their server-id order.
 local function stagger_delay()
     local mm    = AshitaCore:GetMemoryManager();
     local party = mm:GetParty();
@@ -344,8 +347,8 @@ local function stagger_delay()
             end
         end
     end
-    -- ISSUER-LAST: a follower's rank is in 0..others; slot (others + 1) is strictly past all of them.
-    -- Solo (others == 0) keeps slot 0 so a lone issuer isn't penalised with a needless delay.
+    -- a follower's rank is 0..others; slot (others + 1) is strictly past all of them.
+    -- solo (others == 0) keeps slot 0 so a lone issuer isn't delayed.
     local slot = (state.local_issue and others > 0) and (others + 1) or rank;
     local d = slot * STAGGER_STEP;
     if (d > STAGGER_MAX) then d = STAGGER_MAX; end
@@ -418,7 +421,7 @@ end
 
 -- 0x05B : event option / dialogue response
 local function p_event_option(npc_id, npc_index, zone, menu, opt, automated, u1)
-    -- SORTIE 6: u1 (_unknown1) defaults to 0; the repop-cancel packet needs 16384.
+    -- u1 (_unknown1) defaults to 0; the repop/aminon cancel packet needs 16384.
     inject_out(0x05B, 'IHHHBBHH', npc_id, opt, u1 or 0, npc_index, automated and 1 or 0, 0, zone, menu);
 end
 
@@ -435,11 +438,22 @@ local function general_release()
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 });
 end
 
--- Tell the SERVER the event is over. general_release() only injects an INCOMING 0x052
--- (client side); a skipped/interrupted warp can leave the server event-locked, so every
--- subsequent poke times out. This replays the cancel-0x05B (opt 0, u1 16384 -- the same
--- shape the repop path uses) against the last captured menu to drop the event server-side.
--- VERIFY: confirm this clears a real interrupted-warp lock in Apollyon / Odyssey / Sortie.
+-- Menu-specific event-end, mirroring superwarp's release(menu_id). general_release() sends only the
+-- two generic 0x052s; this adds the menu-specific 0x052 (subtype 0x02 + menu id) that clears a lock
+-- tied to a particular menu. Body matches superwarp's ('ICHC'):pack(0,2,menu,0) -> [02, lo, hi, 00].
+local function menu_release(menu)
+    if (menu == nil) then return; end
+    local pm = AshitaCore:GetPacketManager();
+    local lo = bit.band(menu, 0xFF);
+    local hi = bit.band(bit.rshift(menu, 8), 0xFF);
+    pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x02, lo, hi, 0x00 });
+    pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 });
+end
+
+-- Tell the SERVER the event is over. general_release()/menu_release() only inject INCOMING 0x052s
+-- (client side); a skipped/interrupted warp can leave the server event-locked, so every subsequent
+-- poke times out. This replays superwarp's reset cancel-0x05B (opt 0, u1 16384) against the last
+-- captured menu to drop the event server-side.
 local function server_release()
     if (state.last_nid == nil or state.last_menu == nil) then return false; end
     p_event_option(state.last_nid, state.last_nidx, state.last_zone or player_zone(), state.last_menu, 0, false, 16384);
@@ -453,6 +467,19 @@ local function abort(msg, release)
     warn(msg);
     if (release) then general_release(); end
     state.busy = false;
+end
+
+-- Block until the server acks the just-sent step (incoming 0x05C or 0x052, whichever the NPC
+-- sends), then proceed; self-adapts to latency instead of a fixed gap. Falls through after
+-- 'timeout' so a missing ack can't hang us. CALLER MUST set state.response_seen = false immediately
+-- before the paired send, or a response in flight from an earlier step could satisfy this wait early.
+local function wait_response(timeout)
+    local waited = 0;
+    while ((not state.response_seen) and waited < timeout) do
+        coroutine.sleep(RESP_POLL);
+        waited = waited + RESP_POLL;
+    end
+    return state.response_seen;
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -527,12 +554,12 @@ local function run_warp(plan)
         local zone = player_zone();
         local nid, nidx, menu = state.npc_id, state.npc_index, state.menu_id;
 
-        -- 3) Enter / exit are simple two-step option confirmations (a real zone change).
+        -- 3) Enter / exit: two-step option confirm with a real zone change.
         if (plan.kind == 'enter' or plan.kind == 'exit') then
             log((plan.kind == 'enter') and 'Entering Limbus...' or 'Exiting Limbus...');
             p_update_request(player_index());
             coroutine.sleep(D_AFTER_UPDATE);
-            p_event_option(nid, nidx, zone, menu, 1, true);
+            p_event_option(nid, nidx, zone, menu, 0, true);
             coroutine.sleep(D_ENTER_GAP);
             p_event_option(nid, nidx, zone, menu, 1, false);
             ashita.tasks.once(2.0, function() state.busy = false; end);
@@ -576,16 +603,22 @@ local function run_warp(plan)
                 abort('Already at ' .. dest.name .. '.', true);
                 return;
             end
-            -- Odyssey sequence differs from Limbus: no 0x05B view-options step
+            -- Odyssey sequence differs from Limbus/Sortie: no 0x05B view-options step.
+            -- NOTE: superwarp uses NO ack-wait here and a fixed 1.5s 5C->5B gap (it found waiting on
+            -- the Odyssey server response unreliable); we gate with a tight 0.5s cap instead. If
+            -- Odyssey warps ever act flaky, raise RESP_TIMEOUT_OD or floor this gap toward ~1.5s.
             log('Warping to ' .. dest.name .. '.');
             p_update_request(player_index());
             coroutine.sleep(D_AFTER_UPDATE);
+            state.response_seen = false;  -- arm before the move request
             p_zone_move(nid, nidx, zone, menu, dest);
-            coroutine.sleep(D_OD_MOVE);
+            wait_response(RESP_TIMEOUT_OD);
+            state.response_seen = false;  -- arm before the completion option
             p_event_option(nid, nidx, zone, menu, dest.opt, false);
-            coroutine.sleep(0.20);
-            p_update_request(player_index());
-            ashita.tasks.once(.25, function() state.busy = false; end);
+            wait_response(RESP_TIMEOUT_OD);
+            p_update_request(player_index());  -- trailing position re-sync
+            coroutine.sleep(D_DONE_GRACE);
+            state.busy = false;
             return;
         end
 
@@ -608,7 +641,8 @@ local function run_warp(plan)
                     abort('Rematerialize only works at devices or basement bitzers.', true);
                     return;
                 end
-                -- VERIFY: device checks bit37 (0x20), basement bitzer checks bit36 (0x10); both in byte 0x0C.
+                -- device checks bit37 (0x20), basement bitzer checks bit36 (0x10), both in byte 0x0C
+                -- (confirmed vs superwarp: rematerialization_checker 36, +1 for devices).
                 local avail;
                 if (dev) then avail = (bit.band(pc, 0x20) == 0);
                 else          avail = (bit.band(pc, 0x10) == 0); end
@@ -619,10 +653,13 @@ local function run_warp(plan)
                     return;
                 end
                 log('Rematerializing monsters...');
+                -- wait for the server to ack the rematerialize selection before re-syncing.
+                state.response_seen = false;  -- arm before the option
                 p_event_option(nid, nidx, zone, menu, dev and 6 or 9, false);
-                coroutine.sleep(D_AFTER_OPTIONS);
+                wait_response(RESP_TIMEOUT);
                 p_update_request(player_index());
-                ashita.tasks.once(2.0, function() state.busy = false; end);
+                coroutine.sleep(D_DONE_GRACE);
+                state.busy = false;
                 return;
             end
 
@@ -643,7 +680,19 @@ local function run_warp(plan)
                     abort('Use normal/hard at Aminon\'s gadget.', true);
                     return;
                 end
-                dkey = (plan.diff == 'hard') and 'aminon_h' or 'aminon_';
+                -- difficulty locks instance-wide once any member sets it. Honor the live
+                -- bit (pc) over the typed command so a cross-grained normal/hard still warps to
+                -- the valid chamber instead of a dead option index (matches superwarp). pc: 0 =
+                -- Normal locked, 2 = Hard locked, 1 = unset (the typed command sets it).
+                if (pc == 0) then
+                    if (plan.diff == 'hard') then log('Hard unavailable this instance (Normal already set); warping Normal.'); end
+                    dkey = 'aminon_';
+                elseif (pc == 2) then
+                    if (plan.diff == 'normal') then log('Normal unavailable this instance (Hard already set); warping Hard.'); end
+                    dkey = 'aminon_h';
+                else
+                    dkey = (plan.diff == 'hard') and 'aminon_h' or 'aminon_';
+                end
             else -- so_port
                 if (menu >= 1000 and menu <= 1004) then
                     abort('Use the device command for devices.', true);
@@ -683,16 +732,27 @@ local function run_warp(plan)
             coroutine.sleep(D_AFTER_UPDATE);
             p_event_option(nid, nidx, zone, menu, 100, true);
             coroutine.sleep(D_AFTER_OPTIONS);
+            -- wait for the server to ack the move request before continuing.
+            state.response_seen = false;  -- arm before the move request
             p_zone_move(nid, nidx, zone, menu, dest);
-            coroutine.sleep(D_AFTER_MOVE);
+            wait_response(RESP_TIMEOUT);
+            state.response_seen = false;  -- arm before the 0x05B(101) step
             p_event_option(nid, nidx, zone, menu, 101, true);
-            coroutine.sleep((menu == 1013) and D_SO_COMPLETE_LONG or D_SO_COMPLETE);
+            -- menu 1013 keeps a deliberate long fixed delay here -- that's a casket-timing
+            -- workaround (stops casket #H1 popping early), NOT a server-ack wait. Everything
+            -- else gates on the server's response.
+            if (menu == 1013) then
+                coroutine.sleep(D_SO_COMPLETE_LONG);
+            else
+                wait_response(RESP_TIMEOUT);
+            end
             if (spawn_trigger) then
-                p_event_option(nid, nidx, zone, menu, dest.opt, false);  -- VERIFY: basement-bitzer spawn trigger uses 'unknown1'
+                p_event_option(nid, nidx, zone, menu, dest.opt, false);  -- basement-bitzer spawn trigger: opt = unknown1 (confirmed vs superwarp)
             else
                 p_event_option(nid, nidx, zone, menu, 101, false);
             end
-            ashita.tasks.once(2.0, function() state.busy = false; end);
+            coroutine.sleep(D_DONE_GRACE);
+            state.busy = false;
             return;
         end
 
@@ -722,16 +782,22 @@ local function run_warp(plan)
             return;
         end
 
-        -- 5) Send the four-packet same-zone warp.
+        -- 5) Send the same-zone warp. The 0x016 sync and the 0x05B "view options" carry no
+        -- server ack, so they keep a small settle; the 0x05C move and the final 0x05B
+        -- completion are gated on the server's response
         log('Warping to ' .. dest.name .. '.');
         p_update_request(player_index());
         coroutine.sleep(D_AFTER_UPDATE);
         p_event_option(nid, nidx, zone, menu, 100, true);
         coroutine.sleep(D_AFTER_OPTIONS);
+        state.response_seen = false;  -- arm before the move request
         p_zone_move(nid, nidx, zone, menu, dest);
-        coroutine.sleep(D_AFTER_MOVE);
+        wait_response(RESP_TIMEOUT);
+        state.response_seen = false;  -- arm before the completion option
         p_event_option(nid, nidx, zone, menu, dest.opt, false);
-        ashita.tasks.once(2.0, function() state.busy = false; end);
+        wait_response(RESP_TIMEOUT);
+        coroutine.sleep(D_DONE_GRACE);
+        state.busy = false;
     end);
 end
 
@@ -789,10 +855,10 @@ ashita.events.register('command', 'command_cb', function(e)
     end
 
     local sub = args[2]:lower();
-    --   reset  = full clear (also forgets the live poke ids); unlock = lighter (keeps them).
-    --   Both now also fire server_release(): general_release() only fakes an INCOMING 0x052
-    --   (client side); if the SERVER is still event-locked after an interrupted warp, pokes
-    --   time out forever until we replay a cancel-0x05B against the last captured menu.
+    -- reset = full clear (also forgets the live poke ids); unlock = lighter (keeps them).
+    -- Both also fire server_release(): general_release() only injects a client-side incoming
+    -- 0x052, so if the SERVER stays event-locked after an interrupted warp, pokes time out
+    -- forever until we replay a cancel-0x05B against the last captured menu.
     if (sub == 'reset' or sub == 'unlock') then
         state.busy       = false;
         state.awaiting   = false;
@@ -805,8 +871,10 @@ ashita.events.register('command', 'command_cb', function(e)
             state.so_orig    = nil;
             state.so_param_c = nil;
         end
-        local sent = server_release();  -- outgoing event-end to the SERVER (uses last-event snapshot)
-        general_release();              -- incoming event-end to the client UI
+        -- order mirrors superwarp's reset: client-side clears first, server cancel last.
+        general_release();                  -- incoming generic event-end to the client UI
+        menu_release(state.last_menu);      -- incoming menu-specific event-end (superwarp's release())
+        local sent = server_release();      -- outgoing event-end to the SERVER (uses last-event snapshot)
         if (sent) then
             log((sub == 'reset' and 'State reset' or 'Unlock sent') .. ': server + client event-end fired.');
         else
@@ -820,8 +888,8 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
 
-    -- ISSUER-LAST: resolve window-focus identity only when a warp is actually about to
-    -- dispatch (not on help/reset/busy), so non-warp commands skip the FFI calls.
+    -- resolve window-focus identity only when a warp is actually about to dispatch
+    -- (not on help/reset/busy), so non-warp commands skip the FFI calls.
     state.local_issue = is_foreground();
 
     local zone = player_zone();
@@ -884,7 +952,7 @@ ashita.events.register('command', 'command_cb', function(e)
         warn('You are in Odyssey. Use /od commands.');
         return;
     end
-    if (zk == 'sortie') then  -- SORTIE 12
+    if (zk == 'sortie') then
         warn('You are in Sortie. Use /so commands.');
         return;
     end
@@ -937,6 +1005,9 @@ end);
 --   doesn't fight our injected option/move packets; aborts call general_release().
 ----------------------------------------------------------------------------------------------------
 ashita.events.register('packet_in', 'packet_in_cb', function(e)
+    if (state.busy and (e.id == 0x052 or e.id == 0x05C)) then
+        state.response_seen = true;
+    end
     if (not state.awaiting) then return; end
     if (e.id ~= 0x032 and e.id ~= 0x034) then return; end
 
