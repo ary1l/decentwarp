@@ -782,8 +782,8 @@ ashita.events.register('command', 'command_cb', function(e)
     local is_od = args[1]:any('/od', '/odyssey');
     local is_so = args[1]:any('/so', '/sortie');
 
-    -- /dw is purely the help entry point; bare /lb /od /so or a help/? subcommand also show it.
-    if (is_dw or #args < 2 or args[2]:any('help', '?')) then
+	-- /dw front-door: help for bare/help/?, but reset/unlock fall through to the handler below.
+    if (#args < 2 or args[2]:any('help', '?') or (is_dw and not args[2]:any('reset', 'unlock'))) then
         show_help();
         return;
     end
