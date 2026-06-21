@@ -494,7 +494,7 @@ local function run_warp(plan)
 
     ashita.tasks.once(stagger_delay(), function()
         -- 1) Find the NPC.
-        local id, index = find_npc(plan.names, plan.range);  -- OPT 3: dropped unused 'name' local
+        local id, index = find_npc(plan.names, plan.range);  
         if (id == nil) then
             abort('No usable NPC within range. Stand next to ' .. (plan.what or 'the vortex/conflux') .. '.', false);
             return;
@@ -821,11 +821,11 @@ ashita.events.register('command', 'command_cb', function(e)
     end
 
     -- ISSUER-LAST: resolve window-focus identity only when a warp is actually about to
-    -- dispatch (not on help/reset/busy), so non-warp commands skip the FFI calls.  -- OPT 2
+    -- dispatch (not on help/reset/busy), so non-warp commands skip the FFI calls.
     state.local_issue = is_foreground();
 
     local zone = player_zone();
-    local zk   = zonekey(zone);  -- OPT 1: resolve the zone key once; dispatch below reuses it
+    local zk   = zonekey(zone); 
 
     if (is_od) then
         if (zk ~= 'odyssey') then
