@@ -1,6 +1,6 @@
-addon.name    = 'limbuswarp';
+addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.03';
+addon.version = '.04';
 addon.desc    = 'Limbus, Odyssey, and Sortie NPC warp commands.';
 
 require('common');
@@ -10,14 +10,14 @@ local chat = require('chat');
 -- Tunables
 ----------------------------------------------------------------------------------------------------
 local SEARCH_RANGE     = 6.0;
-local SEARCH_RANGE_SO  = 20.0;  
+local SEARCH_RANGE_SO  = 20.0;
 local POKE_TIMEOUT     = 3.0;   -- seconds to wait for the NPC menu after poking
 local POKE_POLL        = 0.1;   -- poll interval while awaiting the menu
 local D_AFTER_UPDATE   = 0.10;  -- delay after the 0x016 update request
 local D_AFTER_OPTIONS  = 0.20;  -- delay after the 0x05B "view options" packet
 local D_AFTER_MOVE     = 0.40;  -- delay after the 0x05C in-zone move request
 local D_ENTER_GAP      = 0.30;  -- delay between the two 0x05B packets for enter/exit
-local D_OD_MOVE        = 1.50;  -- gap between 0x05C and the final 0x05B in Odyssey (server is slow there)
+local D_OD_MOVE        = 0.25;  -- gap between 0x05C and the final 0x05B in Odyssey (server is slow there)
 local STAGGER_STEP     = 0.50;  -- per party-rank delay so multisent warps don't fire on the same frame
 local STAGGER_MAX      = 3.00;  -- safety cap on the stagger delay
 local D_SO_COMPLETE    = 0.50;  -- SORTIE: gap before the final 0x05B in Sortie
@@ -47,7 +47,6 @@ local NPC_SO_REPOP  = T{ ['Diaphanous Device'] = true, ['Diaphanous Bitzer'] = t
 ----------------------------------------------------------------------------------------------------
 -- Destination data (parsed verbatim from superwarp/map/limbus.lua)
 --   menu = the menu id that NPC's vortex opens; x/z/y/h = arrival pos + heading;
---   opt  = menu option index (superwarp 'unknown1'); u2 = superwarp 'unknown2' (always 1)
 ----------------------------------------------------------------------------------------------------
 local DEST = {
     apollyon = {
@@ -269,8 +268,8 @@ end
 local function zonekey(zone)
     if (zone == ZONE_APOLLYON) then return 'apollyon'; end
     if (zone == ZONE_TEMENOS) then return 'temenos'; end
-    if (ODYSSEY_ZONES[zone]) then return 'odyssey'; end 
-    if (SORTIE_ZONES[zone]) then return 'sortie'; end    
+    if (ODYSSEY_ZONES[zone]) then return 'odyssey'; end
+    if (SORTIE_ZONES[zone]) then return 'sortie'; end
     return nil;
 end
 
@@ -364,9 +363,9 @@ local function find_npc(nameset, range)
     local py = ent:GetLocalPositionY(pidx);
     local pz = ent:GetLocalPositionZ(pidx);
 
-    local best_id, best_index, best_d = nil, nil, nil; 
+    local best_id, best_index, best_d = nil, nil, nil;
     local count = ent:GetEntityMapSize();
-    
+
     for i = 0, count - 1 do
         local sid = ent:GetServerId(i);
         if (sid ~= nil and sid ~= 0) then
@@ -387,7 +386,7 @@ local function find_npc(nameset, range)
             end
         end
     end
-    return best_id, best_index; 
+    return best_id, best_index;
 end
 ----------------------------------------------------------------------------------------------------
 -- Packet construction
@@ -577,8 +576,7 @@ local function run_warp(plan)
                 abort('Already at ' .. dest.name .. '.', true);
                 return;
             end
-            -- Odyssey sequence differs from Limbus: no 0x05B view-options step, and a
-            -- mandatory ~1.5s gap before the final 0x05B (the server is sluggish in here).
+            -- Odyssey sequence differs from Limbus: no 0x05B view-options step
             log('Warping to ' .. dest.name .. '.');
             p_update_request(player_index());
             coroutine.sleep(D_AFTER_UPDATE);
@@ -587,7 +585,7 @@ local function run_warp(plan)
             p_event_option(nid, nidx, zone, menu, dest.opt, false);
             coroutine.sleep(0.20);
             p_update_request(player_index());
-            ashita.tasks.once(2.0, function() state.busy = false; end);
+            ashita.tasks.once(.25, function() state.busy = false; end);
             return;
         end
 
@@ -741,6 +739,7 @@ end
 -- Command parsing
 ----------------------------------------------------------------------------------------------------
 local function show_help()
+    log('DecentWarp: /dw shows this help. Warp with /lb, /od, /so.');
     log('Limbus warp commands (/lb or /limbus):');
     log('  enter           - zone into Limbus (stand at the entrance Swirling Vortex)');
     log('  exit            - leave Apollyon (stand at the Radiant Aureole)');
@@ -775,16 +774,16 @@ end
 
 ashita.events.register('command', 'command_cb', function(e)
     local args = e.command:args();
-    if (#args == 0 or not args[1]:any('/lb', '/limbus', '/od', '/odyssey', '/so', '/sortie')) then
+    if (#args == 0 or not args[1]:any('/dw', '/decentwarp', '/lb', '/limbus', '/od', '/odyssey', '/so', '/sortie')) then
         return;
     end
     e.blocked = true;
+    local is_dw = args[1]:any('/dw', '/decentwarp');  -- help front-door only; warps stay on /lb /od /so
     local is_od = args[1]:any('/od', '/odyssey');
-    local is_so = args[1]:any('/so', '/sortie'); 
-    -- ISSUER-LAST
-    state.local_issue = is_foreground();
+    local is_so = args[1]:any('/so', '/sortie');
 
-    if (#args < 2 or args[2]:any('help', '?')) then
+    -- /dw is purely the help entry point; bare /lb /od /so or a help/? subcommand also show it.
+    if (is_dw or #args < 2 or args[2]:any('help', '?')) then
         show_help();
         return;
     end
@@ -803,8 +802,8 @@ ashita.events.register('command', 'command_cb', function(e)
             state.menu_id    = nil;
             state.npc_id     = nil;
             state.npc_index  = nil;
-            state.so_orig    = nil;  
-            state.so_param_c = nil;   
+            state.so_orig    = nil;
+            state.so_param_c = nil;
         end
         local sent = server_release();  -- outgoing event-end to the SERVER (uses last-event snapshot)
         general_release();              -- incoming event-end to the client UI
@@ -821,10 +820,15 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
 
+    -- ISSUER-LAST: resolve window-focus identity only when a warp is actually about to
+    -- dispatch (not on help/reset/busy), so non-warp commands skip the FFI calls.  -- OPT 2
+    state.local_issue = is_foreground();
+
     local zone = player_zone();
+    local zk   = zonekey(zone);  -- OPT 1: resolve the zone key once; dispatch below reuses it
 
     if (is_od) then
-        if (zonekey(zone) ~= 'odyssey') then
+        if (zk ~= 'odyssey') then
             warn('Not inside Odyssey.');
             return;
         end
@@ -843,7 +847,7 @@ ashita.events.register('command', 'command_cb', function(e)
 
     -- Sortie dispatch.
     if (is_so) then
-        if (zonekey(zone) ~= 'sortie') then
+        if (zk ~= 'sortie') then
             warn('Not inside Sortie.');
             return;
         end
@@ -876,17 +880,17 @@ ashita.events.register('command', 'command_cb', function(e)
     end
 
     -- /lb from here. If we are standing in Odyssey or Sortie, redirect.
-    if (zonekey(zone) == 'odyssey') then
+    if (zk == 'odyssey') then
         warn('You are in Odyssey. Use /od commands.');
         return;
     end
-    if (zonekey(zone) == 'sortie') then  -- SORTIE 12
+    if (zk == 'sortie') then  -- SORTIE 12
         warn('You are in Sortie. Use /so commands.');
         return;
     end
 
     if (sub == 'enter') then
-        if (zonekey(zone) ~= nil) then
+        if (zk ~= nil) then
             warn('You are already inside Limbus.');
             return;
         end
@@ -895,7 +899,7 @@ ashita.events.register('command', 'command_cb', function(e)
     end
 
     if (sub == 'exit') then
-        if (zonekey(zone) == nil) then
+        if (zk == nil) then
             warn('Use exit from inside Limbus, at the Radiant Aureole.');
             return;
         end
@@ -904,7 +908,7 @@ ashita.events.register('command', 'command_cb', function(e)
     end
 
     -- Everything else requires being inside a Limbus zone.
-    if (zonekey(zone) == nil) then
+    if (zk == nil) then
         warn('Not inside Limbus.');
         return;
     end
@@ -958,7 +962,7 @@ ashita.events.register('packet_in', 'packet_in_cb', function(e)
     state.npc_index  = npc_index;
     state.menu_id    = menu_id;
     state.so_orig    = so_orig;     -- (nil for 0x032 menus, which carry no parameters)
-    state.so_param_c = so_param_c;  
+    state.so_param_c = so_param_c;
 
 
     state.last_nid  = npc_id;
@@ -973,7 +977,7 @@ ashita.events.register('packet_in', 'packet_in_cb', function(e)
 end);
 
 ashita.events.register('load', 'load_cb', function()
-    log('Loaded. /lb help or /od help for commands.');
+    log('Loaded. /dw for commands.');
 end);
 
 ashita.events.register('unload', 'unload_cb', function()
