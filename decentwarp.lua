@@ -22,9 +22,9 @@ local D_ENTER_GAP      = 0.30;  -- gap between the two 0x05B packets for enter/e
 local RESP_TIMEOUT     = 2.0;   -- ack backstop for Limbus/Sortie; only hit on a genuine miss
 local RESP_TIMEOUT_OD  = 0.5;   -- tighter ack cap for Odyssey (slow/unreliable server responses)
 local RESP_POLL        = 0.05;  -- poll interval while awaiting a server response
-local D_DONE_GRACE     = 1.0;   -- grace after the final acked step before clearing busy
-local STAGGER_STEP     = 0.50;  -- per party-rank delay so multisent warps don't fire on one frame
-local STAGGER_MAX      = 3.00;  -- cap on the stagger delay
+local D_DONE_GRACE     = 0.50;   -- grace after the final acked step before clearing busy
+local STAGGER_STEP     = 0.125;  -- per party-rank delay so multisent warps don't fire on one frame
+local STAGGER_MAX      = .50;  -- cap on the stagger delay
 local D_SO_COMPLETE_LONG = 2.00;-- longer gap for Sortie menu 1013 (stops casket #H1 popping early)
 
 ----------------------------------------------------------------------------------------------------
@@ -450,7 +450,7 @@ local function menu_release(menu)
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 });
 end
 
--- Tell the SERVER the event is over. general_release()/menu_release() only inject INCOMING 0x052s
+-- Tell the server the event is over. general_release()/menu_release() only inject incoming 0x052s
 -- (client side); a skipped/interrupted warp can leave the server event-locked, so every subsequent
 -- poke times out. This replays superwarp's reset cancel-0x05B (opt 0, u1 16384) against the last
 -- captured menu to drop the event server-side.
