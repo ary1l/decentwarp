@@ -44,6 +44,6 @@ Other: `/sw help`, `/sw reset` (or `/sw cancel`), `/sw default` (homepoint defau
 
 Settings (retries, response delays, SG tabs, same-zone teleport) are at the top of `sw/engine.lua`.
 
-Not ported: `all`/`party` sending (use Multisend: `/ms send /sw ...`; warps are staggered per box),
+Not ported: `all`/`party` sending (use Multisend: `/ms send /sw ...`; warps are staggered per box only when relayed by Multisend; typed/macro commands fire at once),
 leaving the Mog House via `mg`, favorites/shortcuts config,
 stop-autorun and before/after commands.

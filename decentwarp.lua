@@ -1,6 +1,6 @@
 addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.17';
+addon.version = '.18';
 addon.desc    = 'Limbus, Odyssey, Sortie, and superwarp-style /sw warp commands.';
 
 require('common');
@@ -257,6 +257,7 @@ local state = {
     npc_index   = nil,      -- live NPC target index from the menu packet
     block_menu  = false,    -- block the NPC menu packet so the client UI doesn't fight the injected sequence
     local_issue = false,    -- true when THIS box typed the command (vs received it via Multisend relay)
+    relayed     = false,    -- command arrived via Multisend (mode 0/-1), not typed/macro (mode 1/2)
     so_orig     = nil,      -- Sortie Menu Parameters byte 0x08 (gadget-hub origination)
     so_param_c  = nil,      -- Sortie Menu Parameters byte 0x0C (Aminon difficulty + repop bits)
     last_nid    = nil,      -- NPC server id of the last captured menu
@@ -336,6 +337,7 @@ end
 -- yields to everyone else -- it fires one slot past the highest follower so its poke lands last
 -- (a solo issuer still gets 0). Followers keep their server-id order.
 local function stagger_delay()
+    if (not state.relayed) then return 0; end  -- typed/macro on one box: other party members aren't ours
     local mm    = AshitaCore:GetMemoryManager();
     local party = mm:GetParty();
     local ent   = mm:GetEntity();
@@ -640,7 +642,7 @@ run_warp = function(plan)
     -- and keep running. So the issuer waits for nearby party members to leave the zone, then fires.
     local zoner = (plan.kind == 'enter' or plan.kind == 'exit');
     local wz    = player_zone();
-    local watch = (zoner and state.local_issue) and nearby_followers(wz) or nil;
+    local watch = (zoner and state.local_issue and state.relayed) and nearby_followers(wz) or nil;
     if (watch ~= nil and #watch == 0) then watch = nil; end
 
     ashita.tasks.once((watch ~= nil) and 0 or stagger_delay(), function()
@@ -1268,6 +1270,8 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
     e.blocked = true;
+    -- Ashita CommandMode: Typed = 1, Macro = 2; Multisend relays via QueueCommand(0 or -1).
+    state.relayed = (e.mode ~= nil and e.mode <= 0);
 
     -- Auto-translate tags -> plain text before parsing (superwarp: windower.convert_auto_trans).
     -- Raw tags are binary; lowercasing them corrupts the tag and fuzzy-matching them picks garbage.
