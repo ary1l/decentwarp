@@ -1,10 +1,19 @@
 addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.06';
-addon.desc    = 'Limbus, Odyssey, and Sortie NPC warp commands.';
+addon.version = '.16';
+addon.desc    = 'Limbus, Odyssey, Sortie, and superwarp-style /sw warp commands.';
 
 require('common');
 local chat = require('chat');
+
+-- /sw engine (superwarp port). Make sure the addon folder is on package.path for require('sw.engine').
+do
+    local dir = debug.getinfo(1, 'S').source:match('^@(.*[\\/])');
+    if (dir and not package.path:find(dir, 1, true)) then
+        package.path = dir .. '?.lua;' .. package.path;
+    end
+end
+local sw = require('sw.engine');
 
 ----------------------------------------------------------------------------------------------------
 -- Tunables
@@ -26,6 +35,13 @@ local D_DONE_GRACE     = 0.50;   -- grace after the final acked step before clea
 local STAGGER_STEP     = 0.125;  -- per party-rank delay so multisent warps don't fire on one frame
 local STAGGER_MAX      = .50;  -- cap on the stagger delay
 local D_SO_COMPLETE_LONG = 2.00;-- longer gap for Sortie menu 1013 (stops casket #H1 popping early)
+local ARRIVE_RADIUS    = 6.0;   -- <= this far from a destination pad == already there
+local BUSY_WATCHDOG    = 30.0;
+local MAX_RETRIES      = 10;    -- auto-retry attempts on a failed/skipped warp (IncessantVoid parity)
+local ISSUER_WAIT_MAX  = 10.0;  -- enter/exit: issuer waits up to this long for nearby party members to zone first
+local ISSUER_WAIT_RANGE = 15.0; -- only wait on party members this close at command time
+local D_ISSUER_GRACE   = 0.50;  -- extra settle after the last follower has left the zone
+local RETRY_DELAY      = 1.5;   -- delay before an auto-retry re-fires the warp  -- hard ceiling on a warp task; force-unwedges a stalled run
 
 ----------------------------------------------------------------------------------------------------
 -- Zone constants
@@ -78,31 +94,21 @@ local DEST = {
     },
     temenos = {
         E    = { menu=1000, x=580, z=0, y=86.000007629395, h=63, opt=1, u2=1, name='Entrance' },
-        N1   = { menu=1001, x=380.00003051758, z=71.620002746582, y=376.00003051758, h=191, opt=11, u2=1, name='Northern Tower 1' },
-        N2   = { menu=1002, x=180.00001525879, z=-82.380004882812, y=376.00003051758, h=191, opt=12, u2=1, name='Northern Tower 2' },
-        N3   = { menu=1003, x=60.000003814697, z=71.620002746582, y=376.00003051758, h=191, opt=13, u2=1, name='Northern Tower 3' },
-        N4   = { menu=1004, x=-140, z=-82.380004882812, y=376.00003051758, h=191, opt=14, u2=1, name='Northern Tower 4' },
-        N5   = { menu=1005, x=-260, z=77.620002746582, y=376.00003051758, h=191, opt=15, u2=1, name='Northern Tower 5' },
-        N6   = { menu=1006, x=-460.00003051758, z=-82.380004882812, y=376.00003051758, h=191, opt=16, u2=1, name='Northern Tower 6' },
-        N7   = { menu=1007, x=-580, z=77.620002746582, y=376.00003051758, h=191, opt=17, u2=1, name='Northern Tower 7' },
-        W1   = { menu=1008, x=380.00003051758, z=-2.3800001144409, y=96.000007629395, h=191, opt=21, u2=1, name='Western Tower 1' },
-        W2   = { menu=1009, x=180.00001525879, z=-162.38000488281, y=96.000007629395, h=191, opt=22, u2=1, name='Western Tower 2' },
-        W3   = { menu=1010, x=60.000003814697, z=-2.3800001144409, y=96.000007629395, h=191, opt=23, u2=1, name='Western Tower 3' },
-        W4   = { menu=1011, x=-140, z=-162.38000488281, y=96.000007629395, h=191, opt=24, u2=1, name='Western Tower 4' },
-        W5   = { menu=1012, x=-260, z=-2.3800001144409, y=96.000007629395, h=191, opt=25, u2=1, name='Western Tower 5' },
-        W6   = { menu=1013, x=-460.00003051758, z=-162.38000488281, y=96.000007629395, h=191, opt=26, u2=1, name='Western Tower 6' },
-        W7   = { menu=1014, x=-580, z=-2.3800001144409, y=96.000007629395, h=191, opt=27, u2=1, name='Western Tower 7' },
-        E1   = { menu=1015, x=380.00003051758, z=71.620002746582, y=-184.00001525879, h=191, opt=31, u2=1, name='Eastern Tower 1' },
-        E2   = { menu=1016, x=180.00001525879, z=-82.380004882812, y=-184.00001525879, h=191, opt=32, u2=1, name='Eastern Tower 2' },
-        E3   = { menu=1017, x=60.000003814697, z=71.620002746582, y=-184.00001525879, h=191, opt=33, u2=1, name='Eastern Tower 3' },
-        E4   = { menu=1018, x=-140, z=-82.380004882812, y=-184.00001525879, h=191, opt=34, u2=1, name='Eastern Tower 4' },
-        E5   = { menu=1019, x=-260, z=77.620002746582, y=-184.00001525879, h=191, opt=35, u2=1, name='Eastern Tower 5' },
-        E6   = { menu=1020, x=-460.00003051758, z=-82.380004882812, y=-184.00001525879, h=191, opt=36, u2=1, name='Eastern Tower 6' },
-        E7   = { menu=1021, x=-580, z=77.620002746582, y=-184.00001525879, h=191, opt=37, u2=1, name='Eastern Tower 7' },
-        C1   = { menu=1022, x=580, z=-2.3800001144409, y=-544, h=191, opt=41, u2=1, name='Central Tower 1' },
-        C2   = { menu=1023, x=260, z=-162.38000488281, y=-504.00003051758, h=191, opt=42, u2=1, name='Central Tower 2' },
-        C3   = { menu=1024, x=20, z=-2.3800001144409, y=-544, h=191, opt=43, u2=1, name='Central Tower 3' },
-        C4   = { menu=1025, x=-296, z=-162.38000488281, y=-500.00003051758, h=127, opt=44, u2=1, name='Central Tower 4' },
+        N1   = { menu=1004, x=-140, z=-82.380004882812, y=376.00003051758, h=191, opt=11, u2=1, name='Northern Tower 1' },
+        N2   = { menu=1005, x=-260, z=77.620002746582, y=376.00003051758, h=191, opt=12, u2=1, name='Northern Tower 2' },
+        N3   = { menu=1006, x=-460.00003051758, z=-82.380004882812, y=376.00003051758, h=191, opt=13, u2=1, name='Northern Tower 3' },
+        N4   = { menu=1007, x=-580, z=77.620002746582, y=376.00003051758, h=191, opt=14, u2=1, name='Northern Tower 4' },
+        W1   = { menu=1011, x=-140, z=-162.38000488281, y=96.000007629395, h=191, opt=21, u2=1, name='Western Tower 1' },
+        W2   = { menu=1012, x=-260, z=-2.3800001144409, y=96.000007629395, h=191, opt=22, u2=1, name='Western Tower 2' },
+        W3   = { menu=1013, x=-460.00003051758, z=-162.38000488281, y=96.000007629395, h=191, opt=23, u2=1, name='Western Tower 3' },
+        W4   = { menu=1014, x=-580, z=-2.3800001144409, y=96.000007629395, h=191, opt=24, u2=1, name='Western Tower 4' },
+        E1   = { menu=1018, x=-140, z=-82.380004882812, y=-184.00001525879, h=191, opt=31, u2=1, name='Eastern Tower 1' },
+        E2   = { menu=1019, x=-260, z=77.620002746582, y=-184.00001525879, h=191, opt=32, u2=1, name='Eastern Tower 2' },
+        E3   = { menu=1020, x=-460.00003051758, z=-82.380004882812, y=-184.00001525879, h=191, opt=33, u2=1, name='Eastern Tower 3' },
+        E4   = { menu=1021, x=-580, z=77.620002746582, y=-184.00001525879, h=191, opt=34, u2=1, name='Eastern Tower 4' },
+        C1   = { menu=1023, x=260, z=-162.38000488281, y=-504.00003051758, h=191, opt=41, u2=1, name='Central Tower 1' },
+        C2   = { menu=1024, x=20, z=-2.3800001144409, y=-544, h=191, opt=42, u2=1, name='Central Tower 2' },
+        C3   = { menu=1025, x=-296, z=-162.38000488281, y=-500.00003051758, h=127, opt=43, u2=1, name='Central Tower 3' },
         CN   = { menu=1026, x=-540, z=-2.3800001144409, y=-584, h=191, opt=51, u2=1, name='Temenos CN' },
     },
     odyssey = {
@@ -190,10 +196,10 @@ local PORT = {
         [118]='SE2',[119]='SE3',[120]='SE4',[121]='E1',[123]='E1',
     },
     [ZONE_TEMENOS] = {
-        [1000]='N1',[1001]='N2',[1002]='N3',[1003]='N4',[1004]='N5',[1005]='N6',[1006]='N7',[1007]='E',
-        [1008]='W2',[1009]='W3',[1010]='W4',[1011]='W5',[1012]='W6',[1013]='W7',[1014]='E',
-        [1015]='E2',[1016]='E3',[1017]='E4',[1018]='E5',[1019]='E6',[1020]='E7',[1021]='E',
-        [1022]='C2',[1023]='C3',[1024]='C4',[1025]='E',[1026]='E',
+        [1000]='N1',[1004]='N2',[1005]='N3',[1006]='N4',[1007]='E',
+        [1011]='W2',[1012]='W3',[1013]='W4',[1014]='E',
+        [1018]='E2',[1019]='E3',[1020]='E4',[1021]='E',
+        [1023]='C2',[1024]='C3',[1025]='E',[1026]='E',
     },
 };
 local BACK = {
@@ -204,10 +210,10 @@ local BACK = {
         [118]='E1',[119]='SE1',[120]='SE2',[121]='SE3',[123]='E1',
     },
     [ZONE_TEMENOS] = {
-        [1000]='C4',[1001]='E',[1002]='N1',[1003]='N2',[1004]='N3',[1005]='N4',[1006]='N5',[1007]='N6',
-        [1008]='E',[1009]='W1',[1010]='W2',[1011]='W3',[1012]='W4',[1013]='W5',[1014]='W6',
-        [1015]='E',[1016]='E1',[1017]='E2',[1018]='E3',[1019]='E4',[1020]='E5',[1021]='E6',
-        [1022]='E',[1023]='C1',[1024]='C2',[1025]='C3',[1026]='E',
+        [1000]='C3',[1004]='E',[1005]='N1',[1006]='N2',[1007]='N3',
+        [1011]='E',[1012]='W1',[1013]='W2',[1014]='W3',
+        [1018]='E',[1019]='E1',[1020]='E2',[1021]='E3',
+        [1023]='E',[1024]='C1',[1025]='C2',[1026]='E',
     },
 };
 
@@ -258,6 +264,8 @@ local state = {
     last_nidx   = nil,      -- NPC target index of the last captured menu
     last_menu   = nil,      -- last captured menu id
     last_zone   = nil,      -- zone at the time of the last captured menu
+    last_plan   = nil,      -- plan of the most recent warp (auto-retry replays this)
+    retries     = 0,        -- auto-retry counter for the current warp attempt chain
 };
 
 ----------------------------------------------------------------------------------------------------
@@ -349,10 +357,48 @@ local function stagger_delay()
     end
     -- a follower's rank is 0..others; slot (others + 1) is strictly past all of them.
     -- solo (others == 0) keeps slot 0 so a lone issuer isn't delayed.
-    local slot = (state.local_issue and others > 0) and (others + 1) or rank;
-    local d = slot * STAGGER_STEP;
+    -- issuer goes strictly past the cap; otherwise the cap can tie it with the last followers.
+    if (state.local_issue and others > 0) then return STAGGER_MAX + STAGGER_STEP; end
+    local d = rank * STAGGER_STEP;
     if (d > STAGGER_MAX) then d = STAGGER_MAX; end
     return d;
+end
+
+-- Server ids of active party members in 'zone' within ISSUER_WAIT_RANGE of us (snapshot at dispatch).
+local function nearby_followers(zone)
+    local mm    = AshitaCore:GetMemoryManager();
+    local party = mm:GetParty();
+    local ent   = mm:GetEntity();
+    local list  = {};
+    local pidx  = party:GetMemberTargetIndex(0);
+    if (pidx == nil or pidx == 0) then return list; end
+    local px, py, pz = ent:GetLocalPositionX(pidx), ent:GetLocalPositionY(pidx), ent:GetLocalPositionZ(pidx);
+    for i = 1, 5 do
+        if (party:GetMemberIsActive(i) ~= 0 and party:GetMemberZone(i) == zone) then
+            local tidx = party:GetMemberTargetIndex(i);
+            local sid  = party:GetMemberServerId(i);
+            if (tidx ~= 0 and sid ~= 0) then
+                local dx = ent:GetLocalPositionX(tidx) - px;
+                local dy = ent:GetLocalPositionY(tidx) - py;
+                local dz = ent:GetLocalPositionZ(tidx) - pz;
+                if ((dx*dx + dy*dy + dz*dz) <= (ISSUER_WAIT_RANGE * ISSUER_WAIT_RANGE)) then
+                    list[#list + 1] = sid;
+                end
+            end
+        end
+    end
+    return list;
+end
+
+-- True while that party member is still active, in 'zone', and has a target index here.
+local function follower_present(sid, zone)
+    local party = AshitaCore:GetMemoryManager():GetParty();
+    for i = 1, 5 do
+        if (party:GetMemberIsActive(i) ~= 0 and party:GetMemberServerId(i) == sid) then
+            return party:GetMemberZone(i) == zone and party:GetMemberTargetIndex(i) ~= 0;
+        end
+    end
+    return false;
 end
 
 -- Find the nearest valid NPC whose name contains a key in 'nameset', within SEARCH_RANGE.
@@ -390,6 +436,19 @@ local function find_npc(nameset, range)
         end
     end
     return best_id, best_index;
+end
+
+-- True when we are already standing on a destination pad. DEST x/y/z share the entity's
+-- coordinate convention (p_zone_move packs them as x, z, y for the wire).
+local function at_dest(d)
+    if (d == nil or d.x == nil) then return false; end
+    local pidx = player_index();
+    if (pidx == nil or pidx == 0) then return false; end
+    local ent = AshitaCore:GetMemoryManager():GetEntity();
+    local dx = ent:GetLocalPositionX(pidx) - d.x;
+    local dy = ent:GetLocalPositionY(pidx) - (d.y or 0);
+    local dz = ent:GetLocalPositionZ(pidx) - (d.z or 0);
+    return (dx*dx + dy*dy + dz*dz) <= (ARRIVE_RADIUS * ARRIVE_RADIUS);
 end
 ----------------------------------------------------------------------------------------------------
 -- Packet construction
@@ -456,17 +515,39 @@ end
 -- captured menu to drop the event server-side.
 local function server_release()
     if (state.last_nid == nil or state.last_menu == nil) then return false; end
-    p_event_option(state.last_nid, state.last_nidx, state.last_zone or player_zone(), state.last_menu, 0, false, 16384);
+    local zid = player_zone();
+    -- Stale cross-zone snapshot: that NPC id does not exist here. Firing a 0x05B at it is itself a
+    -- lockup source, so drop the snapshot instead.
+    if (state.last_zone ~= nil and state.last_zone ~= zid) then
+        state.last_nid, state.last_nidx, state.last_menu, state.last_zone = nil, nil, nil, nil;
+        return false;
+    end
+    p_event_option(state.last_nid, state.last_nidx, state.last_zone or zid, state.last_menu, 0, false, 16384);
     return true;
 end
 
--- single abort path for run_warp. warn + clear busy; release=true also feeds
--- synthetic 0x052s (use when a menu was opened/blocked). NPC-not-found and timeout
--- paths pass false, since no menu was ever blocked there.
+-- Both halves of an event-end. Use this any time we blocked a menu and then bailed out: the client
+-- needs the synthetic 0x052 and the SERVER needs the cancel-0x05B. Doing only the client half is
+-- what leaves the box frozen (server still thinks you are mid-event; every later poke is ignored).
+local function full_release(menu)
+    general_release();
+    menu_release(menu or state.menu_id or state.last_menu);
+    return server_release();
+end
+
+-- Single abort path for run_warp.
+--   release=false : no menu was ever opened/blocked (NPC-not-found, poke timeout). Touch nothing.
+--   release=true  : a menu WAS captured and blocked. The old code only injected the client-side
+--                   0x052 here, which left the SERVER event-locked -- that is the "already at that
+--                   porter" freeze: client thinks it is free, server thinks you are mid-event, so
+--                   you cannot move or poke anything until you zone or relog. Send BOTH halves.
 local function abort(msg, release)
     warn(msg);
-    if (release) then general_release(); end
-    state.busy = false;
+    if (release) then full_release(state.menu_id or state.last_menu); end
+    state.awaiting      = false;
+    state.block_menu    = false;
+    state.response_seen = false;
+    state.busy          = false;
 end
 
 -- Block until the server acks the just-sent step (incoming 0x05C or 0x052, whichever the NPC
@@ -516,10 +597,88 @@ end
 -- The warp task
 --   plan = { kind = 'direct'|'port'|'back'|'enter'|'exit', key = <floor key for 'direct'>, names = <set> }
 ----------------------------------------------------------------------------------------------------
-local function run_warp(plan)
-    state.busy = true;
+local warp_seq = 0;
+local run_warp;
 
-    ashita.tasks.once(stagger_delay(), function()
+-- Auto-retry (ported from IncessantVoid): on a failed or skipped warp, release the event
+-- (client + server) and re-fire the same plan after RETRY_DELAY, up to MAX_RETRIES times.
+local function schedule_retry(reason)
+    local plan = state.last_plan;
+    if (plan == nil) then return false; end
+    if (state.retries >= MAX_RETRIES) then
+        warn(('Warp failed after %d retries.'):format(MAX_RETRIES));
+        state.retries   = 0;
+        state.last_plan = nil;
+        return false;
+    end
+    state.retries = state.retries + 1;
+    warn(('%s - retrying [%d/%d]...'):format(reason, state.retries, MAX_RETRIES));
+    ashita.tasks.once(RETRY_DELAY, function()
+        if (not state.busy) then run_warp(plan); end
+    end);
+    return true;
+end
+
+run_warp = function(plan)
+    state.busy = true;
+    state.last_plan = plan;
+    warp_seq = warp_seq + 1;
+
+    -- Hard ceiling: if the task dies or stalls, do not leave the box busy AND event-locked forever.
+    local my_seq = warp_seq;
+    ashita.tasks.once(BUSY_WATCHDOG, function()
+        if (state.busy and warp_seq == my_seq) then
+            warn('Warp task stalled - force clearing.');
+            full_release(nil);
+            state.awaiting   = false;
+            state.block_menu = false;
+            state.busy       = false;
+        end
+    end);
+
+    -- enter/exit zone the box out. If the issuer zones first, followers on /follow lose their target
+    -- and keep running. So the issuer waits for nearby party members to leave the zone, then fires.
+    local zoner = (plan.kind == 'enter' or plan.kind == 'exit');
+    local wz    = player_zone();
+    local watch = (zoner and state.local_issue) and nearby_followers(wz) or nil;
+    if (watch ~= nil and #watch == 0) then watch = nil; end
+
+    ashita.tasks.once((watch ~= nil) and 0 or stagger_delay(), function()
+        if (watch ~= nil) then
+            local waited = 0;
+            while (waited < ISSUER_WAIT_MAX) do
+                local left = 0;
+                for _, sid in ipairs(watch) do
+                    if (follower_present(sid, wz)) then left = left + 1; end
+                end
+                if (left == 0) then break; end
+                coroutine.sleep(POKE_POLL);
+                waited = waited + POKE_POLL;
+            end
+            if (waited >= ISSUER_WAIT_MAX) then
+                warn('Not all followers zoned in time; going anyway.');
+            end
+            coroutine.sleep(D_ISSUER_GRACE);
+        end
+
+        -- 0) Already standing on the pad? Do not poke at all.
+        --    The menu-time guards below still exist as a backstop, but every one of them has to
+        --    open an event first; not opening it is strictly safer.
+        do
+            local pd;
+            if (plan.kind == 'direct') then
+                local zk0 = zonekey(player_zone());
+                pd = zk0 and DEST[zk0] and DEST[zk0][plan.key];
+            elseif (plan.kind == 'so_device') then
+                pd = DEST.sortie[plan.dkey];
+            end
+            if (pd and at_dest(pd)) then
+                warn('Already at ' .. (pd.name or 'that destination') .. '.');
+                state.busy = false;
+                return;
+            end
+        end
+
         -- 1) Find the NPC.
         local id, index = find_npc(plan.names, plan.range);  
         if (id == nil) then
@@ -547,12 +706,19 @@ local function run_warp(plan)
 
         if (state.awaiting) then
             state.awaiting = false;
-            abort('Timed out waiting for the NPC menu. Try again.', false);
+            abort('Timed out waiting for the NPC menu.', false);
+            schedule_retry('No NPC menu');
             return;
         end
 
         local zone = player_zone();
         local nid, nidx, menu = state.npc_id, state.npc_index, state.menu_id;
+		
+		if (nid == nil or menu == nil) then
+            abort('Warp sequence interrupted or missing menu data.', false);
+            schedule_retry('Interrupted warp');
+            return;
+        end
 
         -- 3) Enter / exit: two-step option confirm with a real zone change.
         if (plan.kind == 'enter' or plan.kind == 'exit') then
@@ -562,7 +728,18 @@ local function run_warp(plan)
             p_event_option(nid, nidx, zone, menu, 0, true);
             coroutine.sleep(D_ENTER_GAP);
             p_event_option(nid, nidx, zone, menu, 1, false);
+            state.block_menu = false;
             ashita.tasks.once(2.0, function() state.busy = false; end);
+            -- If the zone change never happened (server refused: no item, party check, etc.) the
+            -- event is still open server-side and the menu we blocked never reached the client.
+            -- Unwedge instead of leaving the box frozen. server_release() self-cancels on a zone
+            -- mismatch, so this is a no-op when the warp did work.
+            local z0 = zone;
+            ashita.tasks.once(6.0, function()
+                if (not state.busy and player_zone() == z0) then
+                    full_release(menu);
+                end
+            end);
             return;
         end
 
@@ -599,7 +776,7 @@ local function run_warp(plan)
                 abort('No such destination in Sheol ' .. sheol:upper() .. '.', true);
                 return;
             end
-            if (dest.menu == menu) then
+            if (dest.menu == menu or at_dest(dest)) then
                 abort('Already at ' .. dest.name .. '.', true);
                 return;
             end
@@ -615,10 +792,17 @@ local function run_warp(plan)
             wait_response(RESP_TIMEOUT_OD);
             state.response_seen = false;  -- arm before the completion option
             p_event_option(nid, nidx, zone, menu, dest.opt, false);
-            wait_response(RESP_TIMEOUT_OD);
+            local od_acked = wait_response(RESP_TIMEOUT_OD);
+            if (not od_acked) then
+                server_release();          -- completion unacked: do not leave the event open
+                menu_release(menu);
+            end
             p_update_request(player_index());  -- trailing position re-sync
             coroutine.sleep(D_DONE_GRACE);
+            state.block_menu = false;
             state.busy = false;
+            if (not od_acked) then schedule_retry('No server response');
+            else state.retries = 0; state.last_plan = nil; end
             return;
         end
 
@@ -648,7 +832,10 @@ local function run_warp(plan)
                 else          avail = (bit.band(pc, 0x10) == 0); end
                 if (not avail) then
                     warn('Rematerialization is not possible yet.');
-                    p_event_option(nid, nidx, zone, menu, 0, false, 16384);  -- cancel menu
+                    p_event_option(nid, nidx, zone, menu, 0, false, 16384);  -- cancel menu (server)
+                    general_release();                                       -- and release the client
+                    menu_release(menu);
+                    state.block_menu = false;
                     ashita.tasks.once(1.0, function() state.busy = false; end);
                     return;
                 end
@@ -656,9 +843,13 @@ local function run_warp(plan)
                 -- wait for the server to ack the rematerialize selection before re-syncing.
                 state.response_seen = false;  -- arm before the option
                 p_event_option(nid, nidx, zone, menu, dev and 6 or 9, false);
-                wait_response(RESP_TIMEOUT);
+                if (not wait_response(RESP_TIMEOUT)) then
+                    server_release();
+                    menu_release(menu);
+                end
                 p_update_request(player_index());
                 coroutine.sleep(D_DONE_GRACE);
+                state.block_menu = false;
                 state.busy = false;
                 return;
             end
@@ -671,7 +862,7 @@ local function run_warp(plan)
                     return;
                 end
                 dkey = plan.dkey;
-                if (SO_DEVICE_MENU[dkey] == menu) then  -- already-at-location guard
+                if (SO_DEVICE_MENU[dkey] == menu or at_dest(DEST.sortie[dkey])) then  -- already-at-location guard
                     abort('Already at ' .. (DEST.sortie[dkey] and DEST.sortie[dkey].name or 'that device') .. '.', true);
                     return;
                 end
@@ -741,18 +932,31 @@ local function run_warp(plan)
             -- menu 1013 keeps a deliberate long fixed delay here -- that's a casket-timing
             -- workaround (stops casket #H1 popping early), NOT a server-ack wait. Everything
             -- else gates on the server's response.
+            local so_acked;
             if (menu == 1013) then
                 coroutine.sleep(D_SO_COMPLETE_LONG);
+                so_acked = true;   -- fixed casket-timing delay, not an ack wait
             else
-                wait_response(RESP_TIMEOUT);
+                so_acked = wait_response(RESP_TIMEOUT);
             end
+            state.response_seen = false;  -- arm before the final option
             if (spawn_trigger) then
                 p_event_option(nid, nidx, zone, menu, dest.opt, false);  -- basement-bitzer spawn trigger: opt = unknown1 (confirmed vs superwarp)
             else
                 p_event_option(nid, nidx, zone, menu, 101, false);
             end
+            local so_final = wait_response(RESP_TIMEOUT);
+            if (not so_final or not so_acked) then
+                -- Same safeguard as the Limbus path: an unacked completion leaves the event open
+                -- server-side and the box locked. Re-clear it.
+                server_release();
+                menu_release(menu);
+            end
             coroutine.sleep(D_DONE_GRACE);
+            state.block_menu = false;
             state.busy = false;
+            if (not so_final or not so_acked) then schedule_retry('No server response');
+            else state.retries = 0; state.last_plan = nil; end
             return;
         end
 
@@ -777,7 +981,7 @@ local function run_warp(plan)
             end
         end
 
-        if (dest.menu == menu) then
+        if (dest.menu == menu or at_dest(dest)) then
             abort('Already at ' .. dest.name .. '.', true);
             return;
         end
@@ -795,9 +999,20 @@ local function run_warp(plan)
         wait_response(RESP_TIMEOUT);
         state.response_seen = false;  -- arm before the completion option
         p_event_option(nid, nidx, zone, menu, dest.opt, false);
-        wait_response(RESP_TIMEOUT);
+        local acked = wait_response(RESP_TIMEOUT);
+        if (not acked) then
+            -- Safeguard (mirrors superwarp's limbus state-check): the move can still go through
+            -- while the completion goes unacked -- e.g. interrupted by taking damage mid-warp --
+            -- leaving the SOURCE floor event locked server-side: missing floor data-bar and a dead
+            -- destination transporter. Re-clear the server event so the next poke isn't blocked.
+            server_release();
+            menu_release(menu);
+        end
         coroutine.sleep(D_DONE_GRACE);
+        state.block_menu = false;
         state.busy = false;
+        if (not acked) then schedule_retry('No server response');
+        else state.retries = 0; state.last_plan = nil; end
     end);
 end
 
@@ -806,26 +1021,38 @@ end
 ----------------------------------------------------------------------------------------------------
 local function show_help()
     log('DecentWarp: /dw shows this help. Warp with /lb, /od, /so.');
+	log('  reset           - forcefully reset the addon state if it gets stuck');
+    log('  unlock          - clear a SERVER-side event lock (after an interrupted warp)');
+    log('  (warping to a pad you are already standing on is now a no-op, not a lock)');
+    log(('  Failed/skipped warps auto-retry up to %d times (%.1fs apart).'):format(MAX_RETRIES, RETRY_DELAY));
     log('Limbus warp commands (/lb or /limbus):');
     log('  enter           - zone into Limbus (stand at the entrance Swirling Vortex)');
     log('  exit            - leave Apollyon (stand at the Radiant Aureole)');
-    log('  port            - advance one floor (or to the entrance off a tower)');
+    log('  port            - advance one floor (or back to the entrance)');
     log('  back            - retreat one floor');
     log('  <floor>         - direct: e.g. nw1, se3, n7, c4, cn, e (entrance)');
-    log('  reset           - forcefully reset the addon state if it gets stuck');
-    log('  unlock          - clear a SERVER-side event lock (after an interrupted warp)');
     log('Odyssey commands (/od or /odyssey):');
     log('  port            - warp to the paired Conflux (the other side)');
     log('  1 | 2 | 3       - warp to Translocator #1/#2/#3 in this Sheol');
-    log('  reset           - forcefully reset the addon state if it gets stuck');
-    log('  unlock          - clear a SERVER-side event lock (after an interrupted warp)');
     log('Sortie commands (/so or /sortie):');
     log('  port            - smart warp (gadget hub <-> gadget, bitzer pair, Aminon)');
     log('  device <s|a|b|c|d> - warp to a Diaphanous Device');
     log('  normal | hard   - set Aminon difficulty (at Aminon\'s gadget)');
     log('  repop           - rematerialize monsters (devices / basement bitzers)');
-    log('  reset           - forcefully reset the addon state if it gets stuck');
-    log('  unlock          - clear a SERVER-side event lock (after an interrupted warp)');
+    log('Other warps (/sw <system> ...), superwarp syntax with fuzzy zone names:');
+    log('  hp | wp | sg | pw | un | ew | ab | po | vw | ca | in | we | mg | ds | to | spd');
+    log('  e.g. /sw hp jeuno 1, /sw wp ... , /sw ew enter, /sw ab enter, /sw hp missing');
+    log('  /sw <zone>       - use the nearest warp NPC (e.g. at a homepoint: /sw boyahda)');
+    log('  /sw              - smart: enter/exit/return at the nearest warp NPC');
+    log('  /sw help         - full per-system help');
+    log('  /uw ...          - Uberwarp syntax works too (/uw help)');
+    log('Windower superwarp parity: /sw so|se <s/a/b/c/d or 0-4|port|normal|hard|repop>,');
+    log('  /sw od|ody <1-3|port>, /sw li|te|ap <floor|port|back|enter|exit>, /sw order;');
+    log('  smart /sw, /sw 1, /sw b, /sw nw1, /sw port inside Sortie/Odyssey/Limbus.');
+    log('  aliases          - edit aliases.lua (e.g. /sw eastah), then /addon reload decentwarp');
+    log('  /sw reset|cancel - cancel a /sw warp and release the menu');
+    log('  /sw default      - toggle homepoint defaults (Legacy / New)');
+
 end
 
 local function resolve_direct_key(zone, token)
@@ -838,12 +1065,291 @@ local function resolve_direct_key(zone, token)
     return nil;
 end
 
+----------------------------------------------------------------------------------------------------
+-- Uberwarp syntax (/uw, /uberwarp) translated onto /sw, so Uberwarp macros/aliases keep working.
+----------------------------------------------------------------------------------------------------
+local UW_SAME = { hp = 'hp', wp = 'wp', sg = 'sg', pw = 'pw', ab = 'ab', aw = 'ab', uc = 'un', ep = 'ew', rp = 'po' };
+local UW_NONE = {
+    ea = 'Al\'Taieu entry (ea)', cw = 'Adoulin crystal warp (cw)', sa = 'scalable areas (sa)',
+    cu = 'castoff points (cu)',   cp = 'castoff points (cp)',
+};
+
+local function show_uw_help()
+    log('Uberwarp syntax (/uw) runs through DecentWarp /sw:');
+    log('  ad [zone] or [zone] -> /sw [zone]   (nearest warp NPC)');
+    log('  hp wp sg pw ab -> same     uc -> un   ep -> ew   rp -> po   aw -> ab');
+    log('  ev -> /sw ew domain        ae -> /sw ab enter');
+    log('  ee -> /sw ew enter (outside escha) / ew exit (inside escha)');
+    log('  CHECK -> missing           reset -> /sw reset');
+    log('  Not supported: ea, cw, sa, cu, cp, NOWARP (no verified packet data).');
+end
+
+-- Returns a /sw argument list, or nil plus a message ('help' = show help).
+local function uw_to_sw(args)
+    local sys  = args[2] and args[2]:lower() or 'ad';
+    local rest = {};
+    for i = 3, #args do
+        local a = args[i];
+        if (a:upper() == 'NOWARP') then
+            return nil, 'NOWARP is not supported (superwarp\'s domain always warps after getting Elvorseal).';
+        end
+        rest[#rest + 1] = (a:upper() == 'CHECK') and 'missing' or a;
+    end
+    local out = { '/sw' };
+    local function add(...) for _, v in ipairs({ ... }) do out[#out + 1] = v; end end
+    if (sys == 'help' or sys == '?') then return nil, 'help'; end
+    if (sys == 'reset' or sys == 'cancel') then add('reset'); return out; end
+    if (UW_NONE[sys]) then return nil, UW_NONE[sys] .. ' is not supported (no verified packet data).'; end
+    if (sys == 'ad') then
+        add(unpack(rest));
+    elseif (UW_SAME[sys]) then
+        add(UW_SAME[sys], unpack(rest));
+    elseif (sys == 'ev') then
+        add('ew', 'domain');
+    elseif (sys == 'ae') then
+        add('ab', 'enter');
+    elseif (sys == 'ee') then
+        local z  = player_zone();
+        local ez = sw.maps.escha and sw.maps.escha.escha_zones;
+        if (z == 33) then return nil, 'Exiting Al\'Taieu (ee) is not supported (no verified packet data).'; end
+        add('ew', (ez and ez:contains(z)) and 'exit' or 'enter');
+    else
+        -- Not a system name: treat as a zone, same as /uw ad <zone>.
+        add(args[2], unpack(rest));
+    end
+    return out;
+end
+
+----------------------------------------------------------------------------------------------------
+-- Windower superwarp parity: /sw so|se, /sw od|ody|oy, /sw li|te|ap and the smart /sw inside
+-- Sortie / Odyssey / Limbus are translated onto DecentWarp's /so /od /lb handlers.
+-- Semantics follow AkadenTK/superwarp (superwarp.lua handle_warp/smart_command, map/sortie.lua,
+-- map/odyssey.lua, map/limbus.lua).
+----------------------------------------------------------------------------------------------------
+local SWP_SO = { so = true, se = true };
+local SWP_OD = { od = true, ody = true, oy = true };
+local SWP_LB = { li = true, te = true, ap = true, lb = true };
+local SWP_ALL   = { all = true, ['@all'] = true, party = true, ['@party'] = true };
+local SWP_SO_DEV = { ['0'] = 's', ['1'] = 'a', ['2'] = 'b', ['3'] = 'c', ['4'] = 'd',
+                     s = 's', a = 'a', b = 'b', c = 'c', d = 'd' };
+-- map/sortie.lua temp_item_ids
+local SO_SHARD    = { B = 9907, C = 9908, E = 9910, F = 9911, G = 9912, H = 9913 };
+local SO_FRAG_D   = 9917;
+local swp_reverse_order = false;   -- superwarp "sw order" (ABC vs CBA)
+
+local function has_temp_item(id)
+    local inv = AshitaCore:GetMemoryManager():GetInventory();
+    for i = 0, inv:GetContainerCountMax(3) - 1 do   -- container 3 = temporary items
+        local it = inv:GetContainerItem(3, i);
+        if (it ~= nil and it.Id == id) then return true; end
+    end
+    return false;
+end
+
+-- superwarp sortie auto_select_sub_zone (no device given)
+local function so_auto_device()
+    if (has_temp_item(SO_SHARD.G)) then return 'c'; end
+    if (has_temp_item(SO_SHARD.F)) then return 'b'; end
+    if (has_temp_item(SO_SHARD.E)) then return 'a'; end
+    if (has_temp_item(SO_SHARD.H)) then return 'd'; end
+    local job = AshitaCore:GetMemoryManager():GetPlayer():GetMainJob();
+    if (job == 17 and not has_temp_item(SO_SHARD.B)) then return 'b'; end                     -- COR
+    if ((job == 21 or job == 19) and not has_temp_item(SO_SHARD.C)) then return 'c'; end      -- GEO / DNC
+    if (swp_reverse_order and has_temp_item(SO_FRAG_D)) then return 'c'; end
+    return 's';
+end
+
+local function swp_strip(rest)
+    local r = {};
+    for _, v in ipairs(rest) do r[#r + 1] = v; end
+    if (r[1] and (r[1]:lower() == 'warp' or r[1]:lower() == 'w')) then table.remove(r, 1); end
+    -- superwarp: all/@all/party/@party always; a/p only when another arg follows
+    local f = r[1] and r[1]:lower();
+    if (f and (SWP_ALL[f] or ((f == 'a' or f == 'p') and r[2] ~= nil))) then
+        return nil, 'all/party is Windower IPC; on Ashita use Multisend: /ms send /sw ...';
+    end
+    return r;
+end
+
+local function swp_sortie(r)
+    local first = r[1] and r[1]:lower() or '';
+    if (first == 'port' or first == 'normal' or first == 'hard' or first == 'repop') then
+        return { '/so', first };
+    end
+    local last = r[#r] and r[#r]:lower():gsub('^#', '') or '';
+    local dev  = SWP_SO_DEV[last] or so_auto_device();
+    return { '/so', 'device', dev };
+end
+
+local function swp_odyssey(r)
+    local first = r[1] and r[1]:lower() or '';
+    if (first == 'port') then return { '/od', 'port' }; end
+    if (first == 'exit') then return nil, 'Odyssey exit (Otherworldly Vortex) is not ported yet.'; end
+    local last = r[#r] and r[#r]:lower() or '';
+    if (last == '1' or last == '2' or last == '3') then return { '/od', last }; end
+    return nil, 'Odyssey: 1/2/3 (translocator) or port.';
+end
+
+local function swp_limbus(r)
+    local first = r[1] and r[1]:lower() or '';
+    if (first == 'port' or first == 'back' or first == 'enter' or first == 'exit') then
+        return { '/lb', first };
+    end
+    if (first == 'next' or first == 'random') then
+        return nil, 'Limbus ' .. first .. ' (floor-data tracking) is not ported yet. Use port/back or a floor (nw1, se3, n2...).';
+    end
+    local last = r[#r];
+    if (last) then return { '/lb', last }; end
+    return nil, 'Limbus: floor (nw1/se3/n2/...), port, back, enter or exit.';
+end
+
+local function nearest_name(nameset, range)
+    local _, idx = find_npc(nameset, range);
+    if (idx == nil) then return nil; end
+    return AshitaCore:GetMemoryManager():GetEntity():GetName(idx);
+end
+
+-- Returns native args, or nil + message, or false (not a Sortie/Odyssey/Limbus command).
+local function sw_parity(args)
+    local sys = args[2] and args[2]:lower() or '';
+    local rest = {};
+    for i = 3, #args do rest[#rest + 1] = args[i]; end
+    local tr = SWP_SO[sys] and swp_sortie or SWP_OD[sys] and swp_odyssey or SWP_LB[sys] and swp_limbus;
+    if (tr) then
+        local r, msg = swp_strip(rest);
+        if (r == nil) then return nil, msg; end
+        return tr(r);
+    end
+
+    -- a real /sw system name (hp, wp, ...) or missing keeps going to the /sw engine
+    if (sys == 'missing' or sw.map_by_short(sys) ~= nil) then return false; end
+
+    -- smart /sw [args] inside Sortie / Odyssey / Limbus (superwarp the_superwarp + smart_command)
+    local zone = player_zone();
+    local zk   = zonekey(zone);
+    local r = {};
+    for i = 2, #args do r[#r + 1] = args[i]; end
+    if (zk == 'sortie') then
+        if (#r == 1 and r[1]:lower() == 'a') then r[1] = '#a'; end   -- superwarp: bare "a" in Sortie = device A
+        local r2, msg = swp_strip(r);
+        if (r2 == nil) then return nil, msg; end
+        if (#r2 == 1 and r2[1]:lower() == 'p') then return nil, 'all/party is Windower IPC; on Ashita use Multisend: /ms send /sw ...'; end
+        if (#r2 > 0) then return swp_sortie(r2); end
+        local n = nearest_name({ ['Diaphanous Device'] = true, ['Diaphanous Bitzer'] = true, ['Diaphanous Gadget'] = true }, SEARCH_RANGE_SO);
+        if (n == nil) then return nil, 'No Diaphanous objects nearby.'; end
+        if (n:find('Device', 1, true)) then return { '/so', 'device', so_auto_device() }; end
+        if (n:find('?', 1, true)) then return { '/so', 'normal' }; end
+        return { '/so', 'port' };
+    elseif (zk == 'odyssey') then
+        local r2, msg = swp_strip(r);
+        if (r2 == nil) then return nil, msg; end
+        if (#r2 > 0) then return swp_odyssey(r2); end
+        local n = nearest_name({ ['Translocator'] = true, ['Veridical Conflux'] = true, ['Otherworldly Vortex'] = true });
+        if (n == nil) then return nil, 'No Odyssey warp NPCs nearby.'; end
+        if (n:find('Conflux', 1, true)) then return { '/od', 'port' }; end
+        if (n:find('Vortex', 1, true)) then return nil, 'Odyssey exit (Otherworldly Vortex) is not ported yet.'; end
+        return nil, 'At a Translocator: /sw 1, /sw 2 or /sw 3.';
+    elseif (zk == 'apollyon' or zk == 'temenos') then
+        local r2, msg = swp_strip(r);
+        if (r2 == nil) then return nil, msg; end
+        if (#r2 > 0) then return swp_limbus(r2); end
+        if (nearest_name(NPC_EXIT)) then return { '/lb', 'exit' }; end
+        return nil, 'Limbus next (floor-data tracking) is not ported yet. Use /sw port, /sw back or /sw <floor>.';
+    elseif (zone == 33 and #r == 0 and nearest_name(NPC_ENTER)) then
+        return { '/lb', 'enter' };
+    end
+    local f = r[1] and r[1]:lower();
+    if (f and (SWP_ALL[f] or (#r == 1 and (f == 'a' or f == 'p')))) then
+        return nil, 'all/party is Windower IPC; on Ashita use Multisend: /ms send /sw ...';
+    end
+    return false;
+end
+
 ashita.events.register('command', 'command_cb', function(e)
     local args = e.command:args();
-    if (#args == 0 or not args[1]:any('/dw', '/decentwarp', '/lb', '/limbus', '/od', '/odyssey', '/so', '/sortie')) then
+    if (#args == 0 or not args[1]:any('/dw', '/decentwarp', '/lb', '/limbus', '/od', '/odyssey', '/so', '/sortie', '/sw', '/superwarp', '/uw', '/uberwarp')) then
         return;
     end
     e.blocked = true;
+
+    -- Auto-translate tags -> plain text before parsing (superwarp: windower.convert_auto_trans).
+    -- Raw tags are binary; lowercasing them corrupts the tag and fuzzy-matching them picks garbage.
+    if (args[1]:any('/sw', '/superwarp', '/uw', '/uberwarp')) then
+        -- Pad each tag (0xFD ... 0xFD) with spaces first: "[Kamihr Drifts]4" must become "Kamihr Drifts 4".
+        local AT   = string.char(0xFD);
+        local line = e.command:gsub(AT .. '[^' .. AT .. ']*' .. AT, ' %0 ');
+        local okat, conv = pcall(function()
+            return AshitaCore:GetChatManager():ParseAutoTranslate(line, false);
+        end);
+        if (okat and type(conv) == 'string' and conv ~= '') then
+            conv = conv:gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '');
+            args = conv:args();
+        end
+    end
+
+    if (args[1]:any('/uw', '/uberwarp')) then
+        local out, msg = uw_to_sw(args);
+        if (out == nil) then
+            if (msg == 'help') then show_uw_help(); else warn(msg); end
+            return;
+        end
+        args = out;
+    end
+
+    -- Windower parity: Sortie / Odyssey / Limbus through /sw land on /so /od /lb below.
+    if (args[1]:any('/sw', '/superwarp')) then
+        local sys0 = args[2] and args[2]:lower() or '';
+        if (sys0 == 'order') then
+            swp_reverse_order = not swp_reverse_order;
+            log('Sortie smart order: ' .. (swp_reverse_order and 'CBA' or 'ABC'));
+            return;
+        end
+        if (not (sys0 == 'help' or sys0 == '?' or sys0 == 'reset' or sys0 == 'cancel' or sys0 == 'debug' or sys0 == 'default' or sys0 == 'hpdefault')) then
+            local native, msg = sw_parity(args);
+            if (native == nil) then warn(msg); return; end
+            if (native) then args = native; end
+        end
+    end
+
+    -- /sw: superwarp-style systems (homepoints, waypoints, survival guides, escha, abyssea, ...)
+    if (args[1]:any('/sw', '/superwarp')) then
+        local sys = args[2] and args[2]:lower() or 'smart';
+        if (sys == 'help' or sys == '?') then
+            sw.help();
+            return;
+        end
+        if (sys == 'reset' or sys == 'cancel') then
+            sw.reset(false);
+            return;
+        end
+        if (sys == 'default' or sys == 'hpdefault') then
+            sw.settings.hp_legacy_defaults = not sw.settings.hp_legacy_defaults;
+            log('/sw homepoint defaults: ' .. (sw.settings.hp_legacy_defaults and 'Legacy (first homepoint)' or 'New (popular homepoint per zone)'));
+            return;
+        end
+        if (sys == 'debug') then
+            sw.settings.debug = not sw.settings.debug;
+            log('/sw debug ' .. (sw.settings.debug and 'on' or 'off'));
+            return;
+        end
+        if (state.busy or sw.active()) then
+            warn('A warp is already in progress.');
+            return;
+        end
+        state.local_issue = is_foreground();
+        state.last_plan   = nil;   -- keep DecentWarp's event-skip retry from replaying an old Limbus plan
+        if (sw.map_by_short(sys) == nil) then
+            -- superwarp smart command: "/sw <zone>" or bare "/sw" -> system of the nearest warp NPC
+            local rest = {};
+            for i = 2, #args do rest[#rest + 1] = args[i]; end
+            ashita.tasks.once(stagger_delay(), function() sw.smart(rest); end);
+            return;
+        end
+        local rest = {};
+        for i = 3, #args do rest[#rest + 1] = args[i]; end
+        ashita.tasks.once(stagger_delay(), function() sw.command(sys, rest); end);
+        return;
+    end
     local is_dw = args[1]:any('/dw', '/decentwarp');  -- help front-door only; warps stay on /lb /od /so
     local is_od = args[1]:any('/od', '/odyssey');
     local is_so = args[1]:any('/so', '/sortie');
@@ -870,6 +1376,8 @@ ashita.events.register('command', 'command_cb', function(e)
             state.npc_index  = nil;
             state.so_orig    = nil;
             state.so_param_c = nil;
+            state.last_plan  = nil;
+            state.retries    = 0;
         end
         -- order mirrors superwarp's reset: client-side clears first, server cancel last.
         general_release();                  -- incoming generic event-end to the client UI
@@ -883,7 +1391,7 @@ ashita.events.register('command', 'command_cb', function(e)
         return;
     end
 
-    if (state.busy) then
+    if (state.busy or sw.active()) then
         warn('A warp is already in progress.');
         return;
     end
@@ -891,6 +1399,8 @@ ashita.events.register('command', 'command_cb', function(e)
     -- resolve window-focus identity only when a warp is actually about to dispatch
     -- (not on help/reset/busy), so non-warp commands skip the FFI calls.
     state.local_issue = is_foreground();
+    state.retries   = 0;
+    state.last_plan = nil;
 
     local zone = player_zone();
     local zk   = zonekey(zone); 
@@ -923,6 +1433,12 @@ ashita.events.register('command', 'command_cb', function(e)
             run_warp({ kind = 'so_port', names = NPC_SO_PORT, range = SEARCH_RANGE_SO, what = 'a Diaphanous Gadget or Bitzer (port is in-sector, not the device floor)' });
             return;
         end
+        -- superwarp form: /so s/a/b/c/d, /so #b, /so 0-4 (0=S 1=A 2=B 3=C 4=D). "/so d" alone = Device D.
+        local sdev = SWP_SO_DEV[(sub:gsub('^#', ''))];
+        if (sdev and not (sub == 'd' and args[3] ~= nil)) then
+            run_warp({ kind = 'so_device', dkey = SO_DEVICE_BY_ARG[sdev], names = NPC_SO_DEVICE, range = SEARCH_RANGE_SO, what = 'a Diaphanous Device' });
+            return;
+        end
         if (sub == 'device' or sub == 'dev' or sub == 'd') then
             local a = args[3];
             a = a and a:lower() or 's';
@@ -943,7 +1459,7 @@ ashita.events.register('command', 'command_cb', function(e)
             run_warp({ kind = 'so_repop', names = NPC_SO_REPOP, range = SEARCH_RANGE_SO, what = 'a Diaphanous Device or basement Bitzer' });
             return;
         end
-        warn('Sortie: use port, device <s/a/b/c/d>, normal, hard, or repop.');
+        warn('Sortie: use s/a/b/c/d or 0-4, port, device <s/a/b/c/d>, normal, hard, or repop.');
         return;
     end
 
@@ -1047,11 +1563,36 @@ ashita.events.register('packet_in', 'packet_in_cb', function(e)
     end
 end);
 
+-- "Event skipped" auto-retry (ported from IncessantVoid): a skipped event aborts the warp
+-- client-side but can leave the server event-locked. Release everything and re-fire the plan.
+local last_event_skip_t = 0;
+ashita.events.register('text_in', 'dw_text_in', function(e)
+    local msg = e.message or '';
+    if (not msg:lower():find('event skipped')) then return; end
+    if (sw.active()) then return; end  -- /sw handles its own event skips (0x052 mode 2)
+    local now = os.clock();
+    if ((now - last_event_skip_t) < 2.0) then return; end
+    last_event_skip_t = now;
+    if (state.last_plan == nil) then return; end
+    full_release(state.menu_id or state.last_menu);
+    state.awaiting      = false;
+    state.block_menu    = false;
+    state.response_seen = false;
+    state.busy          = false;
+    schedule_retry('Event skipped');
+end);
+
 ashita.events.register('load', 'load_cb', function()
+    sw.init({ log = log, warn = warn });
     log('Loaded. /dw for commands.');
 end);
 
 ashita.events.register('unload', 'unload_cb', function()
+    pcall(sw.unload);
+    -- Unloading mid-warp with a blocked menu would strand the event server-side.
+    if (state.busy or state.awaiting) then
+        pcall(full_release, state.menu_id or state.last_menu);
+    end
     state.busy       = false;
     state.awaiting   = false;
     state.block_menu = false;
