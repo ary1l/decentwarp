@@ -131,6 +131,26 @@ local function zone_name(z)
     return ok and n or nil;
 end
 
+-- One pass over the entity list per command (the nearest-NPC search used to rescan all ~2300
+-- entities once per system/interaction). Only names/indexes are cached (positions are read live),
+-- and only for 0.25s, so a command reuses it but the next command rescans.
+local snap, snap_t;
+local function entity_snapshot()
+    local now = os.clock();
+    if (snap and snap_t and now >= snap_t and (now - snap_t) < 0.25) then return snap; end
+    local ent = AshitaCore:GetMemoryManager():GetEntity();
+    snap = {};
+    for i = 0, ent:GetEntityMapSize() - 1 do
+        local sid = ent:GetServerId(i);
+        if (sid ~= nil and sid ~= 0) then
+            local name = ent:GetName(i);
+            if (name ~= nil and name ~= '') then snap[#snap + 1] = { i, name }; end
+        end
+    end
+    snap_t = now;
+    return snap;
+end
+
 -- Replaces each map's zone_npc_list (Windower get_mob_list): scan loaded entities whose name starts
 -- with one of the map's NPC names. key = trailing number of the name (homepoint/SG style); waypoints
 -- number by zone-wide index order in superwarp, which loaded entities can't reproduce, so no key.
@@ -140,20 +160,14 @@ local function zone_npc_list(map_name, type_)
     for k, v in pairs(map.npc_names[type_] or {}) do
         names[#names + 1] = (v == true) and k or v;
     end
-    local ent = AshitaCore:GetMemoryManager():GetEntity();
     local out = {};
-    for i = 0, ent:GetEntityMapSize() - 1 do
-        local sid = ent:GetServerId(i);
-        if (sid ~= nil and sid ~= 0) then
-            local name = ent:GetName(i);
-            if (name ~= nil and name ~= '') then
-                for _, needle in ipairs(names) do
-                    if (name:sub(1, #needle) == needle) then
-                        local num = name:match('%d+$');
-                        out[i] = { name = name, key = (map_name ~= 'waypoints' and map_name ~= 'garden' and num) and tostring(num) or nil };
-                        break;
-                    end
-                end
+    for _, e in ipairs(entity_snapshot()) do
+        local i, name = e[1], e[2];
+        for _, needle in ipairs(names) do
+            if (name:sub(1, #needle) == needle) then
+                local num = name:match('%d+$');
+                out[i] = { name = name, key = (map_name ~= 'waypoints' and map_name ~= 'garden' and num) and tostring(num) or nil };
+                break;
             end
         end
     end
@@ -270,6 +284,31 @@ local function resolve_waypoint_subzone(map_name, term)
         end
     end
     return bz, bsz, bm, bs;
+end
+
+-- Exact (case-insensitive) waypoint name lookup across all zones. Returns zone, key of the single
+-- zone that has it; nil if none; nil, nil, list if more than one zone has it.
+local function find_named_waypoint(here, sub)
+    local s = tostring(sub):lower();
+    local hits = {};
+    for zn, zm in pairs(maps.waypoints.warpdata) do
+        if (type(zm) == 'table' and not (zm.index or zm.shortcut)) then
+            for k in pairs(zm) do
+                if (tostring(k):lower() == s) then
+                    if (zn == here) then return zn, k; end  -- current zone has it: keep it local
+                    hits[#hits + 1] = { zn, k };
+                end
+            end
+        end
+    end
+    if (#hits == 1) then return hits[1][1], hits[1][2]; end
+    if (#hits > 1) then
+        local names = {};
+        for _, h in ipairs(hits) do names[#names + 1] = h[1]; end
+        table.sort(names);
+        return nil, nil, names;
+    end
+    return nil;
 end
 
 local function resolve_warp(map_name, zone, sub_zone)
@@ -604,7 +643,21 @@ handle_warp = function(warp, args, fast_retry, retries_remaining, current_sub_cm
     end
     local zone = my_zone();
     local zone_target = args:concat(' ');
+    local zone_typed = (zone_target ~= '');
     if (zone_target == '') then zone_target = zone_name(zone) or ''; end
+    -- "/sw wharf" (no zone typed): superwarp fuzzy-matches the name against the CURRENT zone, so from
+    -- Kamihr Drifts it picked Kamihr's Frontier Station. If this zone has no waypoint by that exact name,
+    -- use the one zone that does (Wharf -> Eastern Adoulin #4). Numbers stay local.
+    if (key == 'waypoints' and not zone_typed and sub_zone_target and not tonumber(sub_zone_target)) then
+        local gz, gk, many = find_named_waypoint(zone_target, sub_zone_target);
+        if (gz) then
+            zone_target, sub_zone_target = gz, gk;
+        elseif (many) then
+            log('"' .. sub_zone_target .. '" is in ' .. table.concat(many, ' and ') .. '. Add the zone, e.g. /sw wp ' .. many[1] .. ' ' .. sub_zone_target);
+            st.loop_count = 0;
+            return;
+        end
+    end
     if (map.auto_select_zone and map.auto_select_zone(zone)) then zone_target = map.auto_select_zone(zone); end
     local specified = { zone = zone_target, subzone = sub_zone_target, legacy = settings.hp_legacy_defaults, order = settings.sortie_reverse_order };
     if (map.auto_select_sub_zone and map.auto_select_sub_zone(zone, specified)) then
@@ -740,7 +793,7 @@ local function on_packet_in(e)
                 dbg(('received 0x%03X for action %d'):format(id, ca.action_index));
                 action.wait_packet = nil;
                 action.incoming_packet = compat.parse_in(id, data);
-                ashita.tasks.once(0, perform_next_action);
+                perform_next_action();  -- same event, like superwarp (no frame lost per step)
             end
         end
     end
@@ -838,8 +891,8 @@ local function on_packet_in(e)
         if (type(q) == 'table') then
             ca.action_queue = q;
             ca.running = true;
-            ashita.tasks.once(0, perform_next_action);
             e.blocked = true;
+            perform_next_action();  -- start right away instead of next frame
         else
             log('No action required.');
             finish_activity();

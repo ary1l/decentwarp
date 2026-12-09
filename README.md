@@ -4,7 +4,8 @@ Install: copy the `decentwarp` folder to `Ashita/addons/` and run `/addon load d
 
 - `/lb` `/od` `/so`: Limbus, Odyssey and Sortie (unchanged).
 - `/sw <system> ...`: superwarp's other systems, ported from AkadenTK/superwarp with fuzzy zone matching.
-- `/sw <zone>` (no system): uses the nearest warp NPC, e.g. `/sw boyahda` at a homepoint. Bare `/sw` = enter/exit/return at the nearest NPC. Auto-translate works anywhere in `/sw`.
+- `/sw <zone>` (no system): uses the nearest warp NPC, e.g. `/sw boyahda` at a homepoint.
+- Named waypoint with no zone (`/sw wharf`, `/uw ad wharf`): if your zone has no waypoint by that name, the one zone that does is used (Wharf = Eastern Adoulin #4). Names in both Adoulins (Mog House, Auction House) need the zone: `/sw wp east mh`. Bare `/sw` = enter/exit/return at the nearest NPC. Auto-translate works anywhere in `/sw`.
 
 | System | Example |
 |---|---|

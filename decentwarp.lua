@@ -1,6 +1,6 @@
 addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.16';
+addon.version = '.17';
 addon.desc    = 'Limbus, Odyssey, Sortie, and superwarp-style /sw warp commands.';
 
 require('common');
@@ -21,16 +21,15 @@ local sw = require('sw.engine');
 local SEARCH_RANGE     = 6.0;
 local SEARCH_RANGE_SO  = 20.0;
 local POKE_TIMEOUT     = 3.0;   -- wait for the NPC menu after poking
-local POKE_POLL        = 0.1;   -- poll interval while awaiting the menu
--- The server acks the 0x05C move and the final 0x05B completion (with a 0x05C or 0x052); those steps
--- gate on the ack (see wait_response). The 0x016 sync and the 0x05B "view options" are NOT acked, so
--- they keep a small fixed settle, matching superwarp's delay-only handling of them.
-local D_AFTER_UPDATE   = 0.10;  -- settle after the 0x016 update request
-local D_AFTER_OPTIONS  = 0.20;  -- settle after the 0x05B "view options" packet
+local POKE_POLL        = 0.01;  -- poll every frame while awaiting the menu
+-- Every event update (automated 0x05B "view options", 0x05C move, final 0x05B) gets a server reply
+-- (0x052 / 0x05C / 0x05B for us), so each step waits for that reply instead of a fixed sleep, like
+-- superwarp's wait_packet gating. The 0x016 sync goes back-to-back, as superwarp sends it.
+local OPT_REPLY_MAX    = 1.00;  -- cap on waiting for the server's reply to the "view options" 0x05B
 local D_ENTER_GAP      = 0.30;  -- gap between the two 0x05B packets for enter/exit
 local RESP_TIMEOUT     = 2.0;   -- ack backstop for Limbus/Sortie; only hit on a genuine miss
 local RESP_TIMEOUT_OD  = 0.5;   -- tighter ack cap for Odyssey (slow/unreliable server responses)
-local RESP_POLL        = 0.05;  -- poll interval while awaiting a server response
+local RESP_POLL        = 0.01;  -- poll every frame while awaiting a server response
 local D_DONE_GRACE     = 0.50;   -- grace after the final acked step before clearing busy
 local STAGGER_STEP     = 0.125;  -- per party-rank delay so multisent warps don't fire on one frame
 local STAGGER_MAX      = .50;  -- cap on the stagger delay
@@ -347,7 +346,7 @@ local function stagger_delay()
     local rank, others = 0, 0;
     for i = 1, 5 do
         local tidx = party:GetMemberTargetIndex(i);
-        if (tidx ~= nil and tidx ~= 0) then
+        if (tidx ~= nil and tidx ~= 0 and ent:GetTrustOwnerTargetIndex(tidx) == 0) then  -- trusts never warp
             local sid = ent:GetServerId(tidx);
             if (sid ~= nil and sid ~= 0) then
                 others = others + 1;
@@ -377,7 +376,7 @@ local function nearby_followers(zone)
         if (party:GetMemberIsActive(i) ~= 0 and party:GetMemberZone(i) == zone) then
             local tidx = party:GetMemberTargetIndex(i);
             local sid  = party:GetMemberServerId(i);
-            if (tidx ~= 0 and sid ~= 0) then
+            if (tidx ~= 0 and sid ~= 0 and ent:GetTrustOwnerTargetIndex(tidx) == 0) then
                 local dx = ent:GetLocalPositionX(tidx) - px;
                 local dy = ent:GetLocalPositionY(tidx) - py;
                 local dz = ent:GetLocalPositionZ(tidx) - pz;
@@ -554,11 +553,12 @@ end
 -- sends), then proceed; self-adapts to latency instead of a fixed gap. Falls through after
 -- 'timeout' so a missing ack can't hang us. CALLER MUST set state.response_seen = false immediately
 -- before the paired send, or a response in flight from an earlier step could satisfy this wait early.
+local function now_s() return ashita.time.clock().ms / 1000; end
+
 local function wait_response(timeout)
-    local waited = 0;
-    while ((not state.response_seen) and waited < timeout) do
+    local t_end = now_s() + timeout;
+    while ((not state.response_seen) and now_s() < t_end) do
         coroutine.sleep(RESP_POLL);
-        waited = waited + RESP_POLL;
     end
     return state.response_seen;
 end
@@ -645,6 +645,7 @@ run_warp = function(plan)
 
     ashita.tasks.once((watch ~= nil) and 0 or stagger_delay(), function()
         if (watch ~= nil) then
+            local t0 = now_s();
             local waited = 0;
             while (waited < ISSUER_WAIT_MAX) do
                 local left = 0;
@@ -653,7 +654,7 @@ run_warp = function(plan)
                 end
                 if (left == 0) then break; end
                 coroutine.sleep(POKE_POLL);
-                waited = waited + POKE_POLL;
+                waited = now_s() - t0;
             end
             if (waited >= ISSUER_WAIT_MAX) then
                 warn('Not all followers zoned in time; going anyway.');
@@ -693,12 +694,12 @@ run_warp = function(plan)
         state.menu_id, state.npc_id, state.npc_index = nil, nil, nil;
         state.so_orig, state.so_param_c = nil, nil;
 
-        local waited, repoked = 0, false;
+        local repoked = false;
+        local t0 = now_s();
         p_poke(id, index);
-        while (state.awaiting and waited < POKE_TIMEOUT) do
+        while (state.awaiting and (now_s() - t0) < POKE_TIMEOUT) do
             coroutine.sleep(POKE_POLL);
-            waited = waited + POKE_POLL;
-            if (not repoked and waited >= (POKE_TIMEOUT * 0.5) and state.awaiting) then
+            if (not repoked and (now_s() - t0) >= (POKE_TIMEOUT * 0.5) and state.awaiting) then
                 repoked = true;
                 p_poke(id, index);
             end
@@ -724,7 +725,6 @@ run_warp = function(plan)
         if (plan.kind == 'enter' or plan.kind == 'exit') then
             log((plan.kind == 'enter') and 'Entering Limbus...' or 'Exiting Limbus...');
             p_update_request(player_index());
-            coroutine.sleep(D_AFTER_UPDATE);
             p_event_option(nid, nidx, zone, menu, 0, true);
             coroutine.sleep(D_ENTER_GAP);
             p_event_option(nid, nidx, zone, menu, 1, false);
@@ -786,7 +786,6 @@ run_warp = function(plan)
             -- Odyssey warps ever act flaky, raise RESP_TIMEOUT_OD or floor this gap toward ~1.5s.
             log('Warping to ' .. dest.name .. '.');
             p_update_request(player_index());
-            coroutine.sleep(D_AFTER_UPDATE);
             state.response_seen = false;  -- arm before the move request
             p_zone_move(nid, nidx, zone, menu, dest);
             wait_response(RESP_TIMEOUT_OD);
@@ -920,9 +919,9 @@ run_warp = function(plan)
             -- Fire the Sortie sequence: 0x016 / 0x05B(100) / 0x05C / 0x05B(101) / final 0x05B.
             log('Warping to ' .. dest.name .. '.');
             p_update_request(player_index());
-            coroutine.sleep(D_AFTER_UPDATE);
+            state.response_seen = false;  -- arm before the options (superwarp waits for this reply)
             p_event_option(nid, nidx, zone, menu, 100, true);
-            coroutine.sleep(D_AFTER_OPTIONS);
+            wait_response(OPT_REPLY_MAX);
             -- wait for the server to ack the move request before continuing.
             state.response_seen = false;  -- arm before the move request
             p_zone_move(nid, nidx, zone, menu, dest);
@@ -986,14 +985,12 @@ run_warp = function(plan)
             return;
         end
 
-        -- 5) Send the same-zone warp. The 0x016 sync and the 0x05B "view options" carry no
-        -- server ack, so they keep a small settle; the 0x05C move and the final 0x05B
-        -- completion are gated on the server's response
+        -- 5) Send the same-zone warp. Each step after the 0x016 sync waits for the server's reply.
         log('Warping to ' .. dest.name .. '.');
         p_update_request(player_index());
-        coroutine.sleep(D_AFTER_UPDATE);
+        state.response_seen = false;  -- arm before the options (superwarp waits for this reply)
         p_event_option(nid, nidx, zone, menu, 100, true);
-        coroutine.sleep(D_AFTER_OPTIONS);
+        wait_response(OPT_REPLY_MAX);
         state.response_seen = false;  -- arm before the move request
         p_zone_move(nid, nidx, zone, menu, dest);
         wait_response(RESP_TIMEOUT);
@@ -1521,8 +1518,17 @@ end);
 --   doesn't fight our injected option/move packets; aborts call general_release().
 ----------------------------------------------------------------------------------------------------
 ashita.events.register('packet_in', 'packet_in_cb', function(e)
-    if (state.busy and (e.id == 0x052 or e.id == 0x05C)) then
-        state.response_seen = true;
+    -- Server replies to an event update (XiPackets 0x052: clears the client's pending flag; superwarp
+    -- waits on 0x052 / 0x05C / 0x05B-for-me per step). 0x052 mode 2 is an event cancel/skip, not a reply.
+    if (state.busy) then
+        if (e.id == 0x05C) then
+            state.response_seen = true;
+        elseif (e.id == 0x052) then
+            if (bit.band(struct.unpack('B', e.data_modified, 0x04 + 1), 0x0F) ~= 2) then state.response_seen = true; end
+        elseif (e.id == 0x05B) then
+            local me = AshitaCore:GetMemoryManager():GetParty():GetMemberServerId(0);
+            if (struct.unpack('I', e.data_modified, 0x10 + 1) == me) then state.response_seen = true; end
+        end
     end
     if (not state.awaiting) then return; end
     if (e.id ~= 0x032 and e.id ~= 0x034) then return; end
