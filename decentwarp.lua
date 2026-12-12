@@ -1,6 +1,6 @@
 addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.18';
+addon.version = '.19';
 addon.desc    = 'Limbus, Odyssey, Sortie, and superwarp-style /sw warp commands.';
 
 require('common');
@@ -418,7 +418,8 @@ local function find_npc(nameset, range)
 
     for i = 0, count - 1 do
         local sid = ent:GetServerId(i);
-        if (sid ~= nil and sid ~= 0) then
+        -- valid, rendered NPCs only (superwarp valid_target; Ashita render flag 0x200 per Thorny)
+        if (sid ~= nil and sid ~= 0 and ent:GetRawEntity(i) ~= nil and bit.band(ent:GetRenderFlags0(i), 0x200) ~= 0) then
             local name = ent:GetName(i);
             if (name ~= nil and #name > 0) then
                 for key, _ in pairs(nameset) do

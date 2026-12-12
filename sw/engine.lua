@@ -142,7 +142,9 @@ local function entity_snapshot()
     snap = {};
     for i = 0, ent:GetEntityMapSize() - 1 do
         local sid = ent:GetServerId(i);
-        if (sid ~= nil and sid ~= 0) then
+        -- superwarp only uses valid_target NPCs. Ashita equivalent (Thorny: Bellhop, LuAshitacast):
+        -- entity exists and render flag 0x200 is set. Skips stale/unrendered entries (left-over HPs).
+        if (sid ~= nil and sid ~= 0 and ent:GetRawEntity(i) ~= nil and bit.band(ent:GetRenderFlags0(i), 0x200) ~= 0) then
             local name = ent:GetName(i);
             if (name ~= nil and name ~= '') then snap[#snap + 1] = { i, name }; end
         end
