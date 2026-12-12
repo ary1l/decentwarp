@@ -1,6 +1,6 @@
 addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.19';
+addon.version = '.20';
 addon.desc    = 'Limbus, Odyssey, Sortie, and superwarp-style /sw warp commands.';
 
 require('common');
