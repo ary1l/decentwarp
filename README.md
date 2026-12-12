@@ -1,6 +1,7 @@
 # DecentWarp (Ashita v4 addon)
 
 Install: copy the `decentwarp` folder to `Ashita/addons/` and run `/addon load decentwarp`.
+Or tick **DecentWarp** under Updates on the GoomSuite app's Home: it installs and keeps it updated.
 
 - `/lb` `/od` `/so`: Limbus, Odyssey and Sortie (unchanged).
 - `/sw <system> ...`: superwarp's other systems, ported from AkadenTK/superwarp with fuzzy zone matching.
@@ -31,7 +32,6 @@ Windower superwarp parity:
 - Odyssey: `/sw od|ody|oy 1/2/3`, `/sw od port`.
 - Limbus: `/sw li|te|ap nw1/se3/n2/...`, `/sw li port|back|enter|exit`.
 - Smart inside those zones: `/sw` (nearest object decides), `/sw 1`, `/sw a` (Sortie: device A), `/sw nw1`, `/sw port`.
-- Not ported: `li next/random`, chest tracking/sync, `od exit`, `all`/`party`/`a`/`p` IPC (use `/ms send /sw ...`).
 
 Uberwarp syntax: `/uw ...` / `/uberwarp ...` is translated onto `/sw` (so `/alias /warp /uw ad` keeps working).
 `ad`=nearest NPC, `uc`=un, `ep`=ew, `rp`=po, `aw`=ab, `ev`=ew domain, `ae`=ab enter, `ee`=ew enter/exit, `CHECK`=missing.
@@ -44,9 +44,7 @@ Other: `/sw help`, `/sw reset` (or `/sw cancel`), `/sw default` (homepoint defau
 
 Settings (retries, response delays, SG tabs, same-zone teleport) are at the top of `sw/engine.lua`.
 
-Not ported: `all`/`party` sending (use Multisend: `/ms send /sw ...`; warps are staggered per box only when relayed by Multisend; typed/macro commands fire at once),
-leaving the Mog House via `mg`, favorites/shortcuts config,
-stop-autorun and before/after commands.
+Not ported: `all`/`party`/`a`/`p` sending (use Multisend: `/ms send /sw ...`, which staggers warps per box; typed or macro commands fire at once), `li next/random`, chest tracking/sync, `od exit`, leaving the Mog House via `mg`, favorites/shortcuts config, stop-autorun, before/after commands.
 
 ## Credits
 
