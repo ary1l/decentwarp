@@ -26,7 +26,7 @@ Install: copy the `decentwarp` folder to `Ashita/addons/` and run `/addon load d
 | to  Tomes | `/sw to zone` |
 | spd Spatial displacement | `/sw spd enter` |
 
-Windower superwarp parity (same commands your Windower friends type):
+Windower superwarp parity:
 - Sortie: `/so s/a/b/c/d` or `/so 0-4` (`/so d` = Device D), `/sw so|se s/a/b/c/d` or `0-4` (0=S, 1=A ... 4=D), `/sw so port|normal|hard|repop`. No device given = superwarp's shard/job auto-pick. `/sw order` toggles ABC/CBA.
 - Odyssey: `/sw od|ody|oy 1/2/3`, `/sw od port`.
 - Limbus: `/sw li|te|ap nw1/se3/n2/...`, `/sw li port|back|enter|exit`.
