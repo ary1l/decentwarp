@@ -1576,10 +1576,17 @@ end);
 
 -- "Event skipped" auto-retry (ported from IncessantVoid): a skipped event aborts the warp
 -- client-side but can leave the server event-locked. Release everything and re-fire the plan.
+-- Only the game's own line, "Event skipped." alone on its line (colour and auto-translate codes and a timestamp
+-- addon's [hh:mm:ss] aside): a player's say / tell / party / linkshell line starts with their name, so one that
+-- only says "event skipped" no longer sets off a retry.
+local function plain_line(s)
+    s = s:gsub('[\30\31].', ''):gsub('\253.-\253', ''):gsub('%c', '');
+    s = s:gsub('^%s+', ''):gsub('%s+$', ''):gsub('^%[[%d:]+%]%s*', '');
+    return s;
+end
 local last_event_skip_t = 0;
 ashita.events.register('text_in', 'dw_text_in', function(e)
-    local msg = e.message or '';
-    if (not msg:lower():find('event skipped')) then return; end
+    if (plain_line(e.message or '') ~= 'Event skipped.') then return; end
     if (sw.active()) then return; end  -- /sw handles its own event skips (0x052 mode 2)
     local now = os.clock();
     if ((now - last_event_skip_t) < 2.0) then return; end
