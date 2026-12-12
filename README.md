@@ -44,6 +44,9 @@ Other: `/sw help`, `/sw reset` (or `/sw cancel`), `/sw default` (homepoint defau
 
 Settings (retries, response delays, SG tabs, same-zone teleport) are at the top of `sw/engine.lua`.
 
+An update from the GoomSuite app replaces `aliases.lua` and `sw/engine.lua` too. Your edited copies are kept in
+`config\addons\decentwarp\backup\<old version>\`: copy your changes back after an update.
+
 Not ported: `all`/`party`/`a`/`p` sending (use Multisend: `/ms send /sw ...`, which staggers warps per box; typed or macro commands fire at once), `li next/random`, chest tracking/sync, `od exit`, leaving the Mog House via `mg`, favorites/shortcuts config, stop-autorun, before/after commands.
 
 ## Credits
