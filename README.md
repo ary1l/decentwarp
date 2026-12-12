@@ -47,3 +47,8 @@ Settings (retries, response delays, SG tabs, same-zone teleport) are at the top 
 Not ported: `all`/`party` sending (use Multisend: `/ms send /sw ...`; warps are staggered per box only when relayed by Multisend; typed/macro commands fire at once),
 leaving the Mog House via `mg`, favorites/shortcuts config,
 stop-autorun and before/after commands.
+
+## Credits
+
+- **superwarp:** Akaden (BSD 3-clause, see [LICENSE](LICENSE)): the `/sw` warp tables, zone matching and warp flow.
+- **Uberwarp:** Thorny: the `/uw` command words.
