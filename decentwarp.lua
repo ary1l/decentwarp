@@ -1,6 +1,6 @@
 addon.name    = 'DecentWarp';
 addon.author  = 'Aryl (ported from AkadenTK/superwarp)';
-addon.version = '.20';
+addon.version = '.21';
 addon.desc    = 'Limbus, Odyssey, Sortie, and superwarp-style /sw warp commands.';
 
 require('common');
@@ -266,6 +266,10 @@ local state = {
     last_zone   = nil,      -- zone at the time of the last captured menu
     last_plan   = nil,      -- plan of the most recent warp (auto-retry replays this)
     retries     = 0,        -- auto-retry counter for the current warp attempt chain
+    retry_pending = false,  -- a retry is queued (only ever one: an interrupt can be reported twice)
+    chain_npc   = nil,      -- NPC server id the chain's first attempt used; a retry only fires from that NPC
+    in_event    = false,    -- the live attempt has a captured menu (event open) that it has not released yet
+    interrupted = false,    -- the server cancelled the live attempt's event (e.g. a monster hit us mid-warp)
 };
 
 ----------------------------------------------------------------------------------------------------
@@ -494,6 +498,7 @@ end
 -- Inject synthetic event-end (0x052) packets to release the client when we blocked a menu
 -- but then aborted the warp, so the box isn't left locked mid-event.
 local function general_release()
+    state.in_event = false;  -- we are closing it ourselves: an event-end/cancel after this is not an interrupt
     local pm = AshitaCore:GetPacketManager();
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
     pm:AddIncomingPacket(0x052, { 0x52, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 });
@@ -503,6 +508,7 @@ end
 -- two generic 0x052s; this adds the menu-specific 0x052 (subtype 0x02 + menu id) that clears a lock
 -- tied to a particular menu. Body matches superwarp's ('ICHC'):pack(0,2,menu,0) -> [02, lo, hi, 00].
 local function menu_release(menu)
+    state.in_event = false;
     if (menu == nil) then return; end
     local pm = AshitaCore:GetPacketManager();
     local lo = bit.band(menu, 0xFF);
@@ -516,6 +522,7 @@ end
 -- poke times out. This replays superwarp's reset cancel-0x05B (opt 0, u1 16384) against the last
 -- captured menu to drop the event server-side.
 local function server_release()
+    state.in_event = false;
     if (state.last_nid == nil or state.last_menu == nil) then return false; end
     local zid = player_zone();
     -- Stale cross-zone snapshot: that NPC id does not exist here. Firing a 0x05B at it is itself a
@@ -543,27 +550,31 @@ end
 --                   0x052 here, which left the SERVER event-locked -- that is the "already at that
 --                   porter" freeze: client thinks it is free, server thinks you are mid-event, so
 --                   you cannot move or poke anything until you zone or relog. Send BOTH halves.
-local function abort(msg, release)
+--   retry         : a reason string queues one retry of the same plan; nil ends the retry chain.
+local end_chain, schedule_retry;  -- defined with the warp task below
+local function abort(msg, release, retry)
     warn(msg);
     if (release) then full_release(state.menu_id or state.last_menu); end
     state.awaiting      = false;
     state.block_menu    = false;
     state.response_seen = false;
     state.busy          = false;
+    if (retry) then schedule_retry(retry); else end_chain(); end
 end
 
 -- Block until the server acks the just-sent step (incoming 0x05C or 0x052, whichever the NPC
 -- sends), then proceed; self-adapts to latency instead of a fixed gap. Falls through after
 -- 'timeout' so a missing ack can't hang us. CALLER MUST set state.response_seen = false immediately
 -- before the paired send, or a response in flight from an earlier step could satisfy this wait early.
+-- Returns at once (false) if the server cancels the event meanwhile, so an interrupted warp stops sending steps.
 local function now_s() return ashita.time.clock().ms / 1000; end
 
 local function wait_response(timeout)
     local t_end = now_s() + timeout;
-    while ((not state.response_seen) and now_s() < t_end) do
+    while ((not state.response_seen) and (not state.interrupted) and now_s() < t_end) do
         coroutine.sleep(RESP_POLL);
     end
-    return state.response_seen;
+    return state.response_seen and not state.interrupted;
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -600,44 +611,93 @@ end
 -- The warp task
 --   plan = { kind = 'direct'|'port'|'back'|'enter'|'exit', key = <floor key for 'direct'>, names = <set> }
 ----------------------------------------------------------------------------------------------------
-local warp_seq = 0;
+-- warp_seq is bumped by every attempt and by /dw reset|unlock or the watchdog. A warp task whose seq is no longer
+-- current has been taken over and stops at its next wait without touching anything: only one attempt ever
+-- drives the shared state. (A stale attempt left running beside its own retry would cancel the retry's menu
+-- server-side and clear busy under it, so the retry never got through.)
+local warp_seq  = 0;
+local retry_gen = 0;  -- bumped when a retry chain ends or a new command replaces it: drops a queued retry
 local run_warp;
 
--- Auto-retry (ported from IncessantVoid): on a failed or skipped warp, release the event
--- (client + server) and re-fire the same plan after RETRY_DELAY, up to MAX_RETRIES times.
-local function schedule_retry(reason)
+-- The retry chain is over: the warp went through, failed for good, or a new command / reset replaced it.
+end_chain = function()
+    retry_gen = retry_gen + 1;
+    state.retry_pending = false;
+    state.retries   = 0;
+    state.last_plan = nil;
+    state.chain_npc = nil;
+end
+
+-- Auto-retry (ported from IncessantVoid): on a failed, skipped or interrupted warp, re-fire the same plan after
+-- RETRY_DELAY, up to MAX_RETRIES times. One retry is queued at a time, and it is never dropped silently.
+schedule_retry = function(reason)
     local plan = state.last_plan;
     if (plan == nil) then return false; end
+    if (state.retry_pending) then return true; end  -- the same failure reported twice
     if (state.retries >= MAX_RETRIES) then
         warn(('Warp failed after %d retries.'):format(MAX_RETRIES));
-        state.retries   = 0;
-        state.last_plan = nil;
+        end_chain();
         return false;
     end
-    state.retries = state.retries + 1;
+    state.retries       = state.retries + 1;
+    state.retry_pending = true;
+    local gen = retry_gen;
     warn(('%s - retrying [%d/%d]...'):format(reason, state.retries, MAX_RETRIES));
     ashita.tasks.once(RETRY_DELAY, function()
-        if (not state.busy) then run_warp(plan); end
+        local t_end = now_s() + BUSY_WATCHDOG;
+        while ((state.busy or sw.active()) and retry_gen == gen and now_s() < t_end) do
+            coroutine.sleep(0.1);
+        end
+        if (retry_gen ~= gen) then return; end  -- reset or a new warp command since
+        state.retry_pending = false;
+        if (state.busy or sw.active()) then
+            warn('Retry dropped: another warp is still running.');
+            end_chain();
+            return;
+        end
+        run_warp(plan);
     end);
     return true;
 end
 
 run_warp = function(plan)
-    state.busy = true;
-    state.last_plan = plan;
+    state.busy        = true;
+    state.last_plan   = plan;
+    state.in_event    = false;
+    state.interrupted = false;
     warp_seq = warp_seq + 1;
+    local my_seq = warp_seq;
 
     -- Hard ceiling: if the task dies or stalls, do not leave the box busy AND event-locked forever.
-    local my_seq = warp_seq;
     ashita.tasks.once(BUSY_WATCHDOG, function()
         if (state.busy and warp_seq == my_seq) then
             warn('Warp task stalled - force clearing.');
+            warp_seq = warp_seq + 1;  -- the stalled task must not touch anything if it ever wakes up
             full_release(nil);
             state.awaiting   = false;
             state.block_menu = false;
             state.busy       = false;
+            end_chain();
         end
     end);
+
+    local function stale() return warp_seq ~= my_seq; end
+
+    -- Call after every wait. True when this attempt must stop: it was taken over (touch nothing), or the
+    -- server cancelled its event mid-warp ("Event skipped", e.g. a monster hit us). Then send no more steps:
+    -- release our side and queue one retry of the same plan.
+    local function stopped(menu)
+        if (stale()) then return true; end
+        if (not state.interrupted) then return false; end
+        state.interrupted = false;
+        full_release(menu);
+        state.awaiting      = false;
+        state.block_menu    = false;
+        state.response_seen = false;
+        state.busy          = false;
+        schedule_retry('Warp interrupted');
+        return true;
+    end
 
     -- enter/exit zone the box out. If the issuer zones first, followers on /follow lose their target
     -- and keep running. So the issuer waits for nearby party members to leave the zone, then fires.
@@ -647,6 +707,7 @@ run_warp = function(plan)
     if (watch ~= nil and #watch == 0) then watch = nil; end
 
     ashita.tasks.once((watch ~= nil) and 0 or stagger_delay(), function()
+        if (stale()) then return; end
         if (watch ~= nil) then
             local t0 = now_s();
             local waited = 0;
@@ -657,12 +718,14 @@ run_warp = function(plan)
                 end
                 if (left == 0) then break; end
                 coroutine.sleep(POKE_POLL);
+                if (stale()) then return; end
                 waited = now_s() - t0;
             end
             if (waited >= ISSUER_WAIT_MAX) then
                 warn('Not all followers zoned in time; going anyway.');
             end
             coroutine.sleep(D_ISSUER_GRACE);
+            if (stale()) then return; end
         end
 
         -- 0) Already standing on the pad? Do not poke at all.
@@ -679,16 +742,25 @@ run_warp = function(plan)
             if (pd and at_dest(pd)) then
                 warn('Already at ' .. (pd.name or 'that destination') .. '.');
                 state.busy = false;
+                end_chain();
                 return;
             end
         end
 
         -- 1) Find the NPC.
-        local id, index = find_npc(plan.names, plan.range);  
+        local id, index = find_npc(plan.names, plan.range);
         if (id == nil) then
-            abort('No usable NPC within range. Stand next to ' .. (plan.what or 'the vortex/conflux') .. '.', false);
+            abort(((state.retries > 0) and 'Retry stopped: no usable NPC within range. Stand next to ' or 'No usable NPC within range. Stand next to ')
+                .. (plan.what or 'the vortex/conflux') .. '.', false);
             return;
         end
+        -- A retry redoes the warp from the NPC it started at. At a different one the interrupted attempt already
+        -- moved us (or we walked off), and firing again would take a port/back warp one step further.
+        if (state.retries > 0 and state.chain_npc ~= nil and id ~= state.chain_npc) then
+            abort('Retry stopped: a different warp NPC is nearest now, so the interrupted warp likely went through.', false);
+            return;
+        end
+        state.chain_npc = id;
 
         -- 2) Poke and await the menu.
         state.awaiting   = true;
@@ -702,25 +774,25 @@ run_warp = function(plan)
         p_poke(id, index);
         while (state.awaiting and (now_s() - t0) < POKE_TIMEOUT) do
             coroutine.sleep(POKE_POLL);
+            if (stale()) then return; end
             if (not repoked and (now_s() - t0) >= (POKE_TIMEOUT * 0.5) and state.awaiting) then
                 repoked = true;
                 p_poke(id, index);
             end
         end
+        if (stopped(state.menu_id)) then return; end
 
         if (state.awaiting) then
             state.awaiting = false;
-            abort('Timed out waiting for the NPC menu.', false);
-            schedule_retry('No NPC menu');
+            abort('Timed out waiting for the NPC menu.', false, 'No NPC menu');
             return;
         end
 
         local zone = player_zone();
         local nid, nidx, menu = state.npc_id, state.npc_index, state.menu_id;
-		
-		if (nid == nil or menu == nil) then
-            abort('Warp sequence interrupted or missing menu data.', false);
-            schedule_retry('Interrupted warp');
+
+        if (nid == nil or menu == nil) then
+            abort('Warp sequence interrupted or missing menu data.', false, 'Interrupted warp');
             return;
         end
 
@@ -730,9 +802,12 @@ run_warp = function(plan)
             p_update_request(player_index());
             p_event_option(nid, nidx, zone, menu, 0, true);
             coroutine.sleep(D_ENTER_GAP);
+            if (stopped(menu)) then return; end
             p_event_option(nid, nidx, zone, menu, 1, false);
             state.block_menu = false;
-            ashita.tasks.once(2.0, function() state.busy = false; end);
+            state.in_event   = false;
+            end_chain();
+            ashita.tasks.once(2.0, function() if (not stale()) then state.busy = false; end end);
             -- If the zone change never happened (server refused: no item, party check, etc.) the
             -- event is still open server-side and the menu we blocked never reached the client.
             -- Unwedge instead of leaving the box frozen. server_release() self-cancels on a zone
@@ -792,19 +867,22 @@ run_warp = function(plan)
             state.response_seen = false;  -- arm before the move request
             p_zone_move(nid, nidx, zone, menu, dest);
             wait_response(RESP_TIMEOUT_OD);
+            if (stopped(menu)) then return; end
             state.response_seen = false;  -- arm before the completion option
             p_event_option(nid, nidx, zone, menu, dest.opt, false);
             local od_acked = wait_response(RESP_TIMEOUT_OD);
+            if (stopped(menu)) then return; end
             if (not od_acked) then
                 server_release();          -- completion unacked: do not leave the event open
                 menu_release(menu);
             end
+            state.in_event = false;
             p_update_request(player_index());  -- trailing position re-sync
             coroutine.sleep(D_DONE_GRACE);
+            if (stale()) then return; end
             state.block_menu = false;
             state.busy = false;
-            if (not od_acked) then schedule_retry('No server response');
-            else state.retries = 0; state.last_plan = nil; end
+            if (not od_acked) then schedule_retry('No server response'); else end_chain(); end
             return;
         end
 
@@ -838,21 +916,27 @@ run_warp = function(plan)
                     general_release();                                       -- and release the client
                     menu_release(menu);
                     state.block_menu = false;
-                    ashita.tasks.once(1.0, function() state.busy = false; end);
+                    end_chain();
+                    ashita.tasks.once(1.0, function() if (not stale()) then state.busy = false; end end);
                     return;
                 end
                 log('Rematerializing monsters...');
                 -- wait for the server to ack the rematerialize selection before re-syncing.
                 state.response_seen = false;  -- arm before the option
                 p_event_option(nid, nidx, zone, menu, dev and 6 or 9, false);
-                if (not wait_response(RESP_TIMEOUT)) then
+                local remat_acked = wait_response(RESP_TIMEOUT);
+                if (stopped(menu)) then return; end
+                if (not remat_acked) then
                     server_release();
                     menu_release(menu);
                 end
+                state.in_event = false;
                 p_update_request(player_index());
                 coroutine.sleep(D_DONE_GRACE);
+                if (stale()) then return; end
                 state.block_menu = false;
                 state.busy = false;
+                end_chain();
                 return;
             end
 
@@ -925,10 +1009,12 @@ run_warp = function(plan)
             state.response_seen = false;  -- arm before the options (superwarp waits for this reply)
             p_event_option(nid, nidx, zone, menu, 100, true);
             wait_response(OPT_REPLY_MAX);
+            if (stopped(menu)) then return; end
             -- wait for the server to ack the move request before continuing.
             state.response_seen = false;  -- arm before the move request
             p_zone_move(nid, nidx, zone, menu, dest);
             wait_response(RESP_TIMEOUT);
+            if (stopped(menu)) then return; end
             state.response_seen = false;  -- arm before the 0x05B(101) step
             p_event_option(nid, nidx, zone, menu, 101, true);
             -- menu 1013 keeps a deliberate long fixed delay here -- that's a casket-timing
@@ -941,6 +1027,7 @@ run_warp = function(plan)
             else
                 so_acked = wait_response(RESP_TIMEOUT);
             end
+            if (stopped(menu)) then return; end
             state.response_seen = false;  -- arm before the final option
             if (spawn_trigger) then
                 p_event_option(nid, nidx, zone, menu, dest.opt, false);  -- basement-bitzer spawn trigger: opt = unknown1 (confirmed vs superwarp)
@@ -948,17 +1035,19 @@ run_warp = function(plan)
                 p_event_option(nid, nidx, zone, menu, 101, false);
             end
             local so_final = wait_response(RESP_TIMEOUT);
+            if (stopped(menu)) then return; end
             if (not so_final or not so_acked) then
                 -- Same safeguard as the Limbus path: an unacked completion leaves the event open
                 -- server-side and the box locked. Re-clear it.
                 server_release();
                 menu_release(menu);
             end
+            state.in_event = false;
             coroutine.sleep(D_DONE_GRACE);
+            if (stale()) then return; end
             state.block_menu = false;
             state.busy = false;
-            if (not so_final or not so_acked) then schedule_retry('No server response');
-            else state.retries = 0; state.last_plan = nil; end
+            if (not so_final or not so_acked) then schedule_retry('No server response'); else end_chain(); end
             return;
         end
 
@@ -994,12 +1083,15 @@ run_warp = function(plan)
         state.response_seen = false;  -- arm before the options (superwarp waits for this reply)
         p_event_option(nid, nidx, zone, menu, 100, true);
         wait_response(OPT_REPLY_MAX);
+        if (stopped(menu)) then return; end
         state.response_seen = false;  -- arm before the move request
         p_zone_move(nid, nidx, zone, menu, dest);
         wait_response(RESP_TIMEOUT);
+        if (stopped(menu)) then return; end
         state.response_seen = false;  -- arm before the completion option
         p_event_option(nid, nidx, zone, menu, dest.opt, false);
         local acked = wait_response(RESP_TIMEOUT);
+        if (stopped(menu)) then return; end
         if (not acked) then
             -- Safeguard (mirrors superwarp's limbus state-check): the move can still go through
             -- while the completion goes unacked -- e.g. interrupted by taking damage mid-warp --
@@ -1008,11 +1100,12 @@ run_warp = function(plan)
             server_release();
             menu_release(menu);
         end
+        state.in_event = false;
         coroutine.sleep(D_DONE_GRACE);
+        if (stale()) then return; end
         state.block_menu = false;
         state.busy = false;
-        if (not acked) then schedule_retry('No server response');
-        else state.retries = 0; state.last_plan = nil; end
+        if (not acked) then schedule_retry('No server response'); else end_chain(); end
     end);
 end
 
@@ -1339,7 +1432,7 @@ ashita.events.register('command', 'command_cb', function(e)
             return;
         end
         state.local_issue = is_foreground();
-        state.last_plan   = nil;   -- keep DecentWarp's event-skip retry from replaying an old Limbus plan
+        end_chain();   -- drop any queued /lb /od /so retry: it must not replay an old plan under this warp
         if (sw.map_by_short(sys) == nil) then
             -- superwarp smart command: "/sw <zone>" or bare "/sw" -> system of the nearest warp NPC
             local rest = {};
@@ -1368,9 +1461,11 @@ ashita.events.register('command', 'command_cb', function(e)
     -- 0x052, so if the SERVER stays event-locked after an interrupted warp, pokes time out
     -- forever until we replay a cancel-0x05B against the last captured menu.
     if (sub == 'reset' or sub == 'unlock') then
-        state.busy       = false;
-        state.awaiting   = false;
-        state.block_menu = false;
+        warp_seq = warp_seq + 1;   -- a warp task still running stops at its next wait instead of fighting on
+        state.busy        = false;
+        state.awaiting    = false;
+        state.block_menu  = false;
+        state.interrupted = false;
         if (sub == 'reset') then
             state.poke_id    = nil;
             state.menu_id    = nil;
@@ -1378,8 +1473,7 @@ ashita.events.register('command', 'command_cb', function(e)
             state.npc_index  = nil;
             state.so_orig    = nil;
             state.so_param_c = nil;
-            state.last_plan  = nil;
-            state.retries    = 0;
+            end_chain();           -- also drops a queued retry
         end
         -- order mirrors superwarp's reset: client-side clears first, server cancel last.
         general_release();                  -- incoming generic event-end to the client UI
@@ -1401,8 +1495,7 @@ ashita.events.register('command', 'command_cb', function(e)
     -- resolve window-focus identity only when a warp is actually about to dispatch
     -- (not on help/reset/busy), so non-warp commands skip the FFI calls.
     state.local_issue = is_foreground();
-    state.retries   = 0;
-    state.last_plan = nil;
+    end_chain();   -- a new command replaces any queued retry of the last one
 
     local zone = player_zone();
     local zk   = zonekey(zone); 
@@ -1524,12 +1617,17 @@ end);
 ----------------------------------------------------------------------------------------------------
 ashita.events.register('packet_in', 'packet_in_cb', function(e)
     -- Server replies to an event update (XiPackets 0x052: clears the client's pending flag; superwarp
-    -- waits on 0x052 / 0x05C / 0x05B-for-me per step). 0x052 mode 2 is an event cancel/skip, not a reply.
+    -- waits on 0x052 / 0x05C / 0x05B-for-me per step). 0x052 mode 2 is an event cancel/skip, not a reply:
+    -- from the server while our event is open, it means the warp was interrupted (superwarp's event-skip check).
     if (state.busy) then
         if (e.id == 0x05C) then
             state.response_seen = true;
         elseif (e.id == 0x052) then
-            if (bit.band(struct.unpack('B', e.data_modified, 0x04 + 1), 0x0F) ~= 2) then state.response_seen = true; end
+            if (bit.band(struct.unpack('B', e.data_modified, 0x04 + 1), 0x0F) ~= 2) then
+                state.response_seen = true;
+            elseif (state.in_event and not e.injected) then
+                state.interrupted = true;
+            end
         elseif (e.id == 0x05B) then
             local me = AshitaCore:GetMemoryManager():GetParty():GetMemberServerId(0);
             if (struct.unpack('I', e.data_modified, 0x10 + 1) == me) then state.response_seen = true; end
@@ -1568,15 +1666,16 @@ ashita.events.register('packet_in', 'packet_in_cb', function(e)
     state.last_menu = menu_id;
     state.last_zone = player_zone();
     state.awaiting   = false;
+    state.in_event   = true;
 
     if (state.block_menu) then
         e.blocked = true;
     end
 end);
 
--- "Event skipped" auto-retry (ported from IncessantVoid): a skipped event aborts the warp
--- client-side but can leave the server event-locked. Release everything and re-fire the plan.
--- Only the game's own line, "Event skipped." alone on its line (colour and auto-translate codes and a timestamp
+-- "Event skipped" auto-retry (ported from IncessantVoid): a skipped event (e.g. a monster hit us mid-warp)
+-- aborts the warp but can leave the server event-locked. The server's 0x052 cancel (packet_in) is the main
+-- signal; this chat line is the backup. Only the game's own line, "Event skipped." alone on its line (colour and auto-translate codes and a timestamp
 -- addon's [hh:mm:ss] aside): a player's say / tell / party / linkshell line starts with their name, so one that
 -- only says "event skipped" no longer sets off a retry.
 local function plain_line(s)
@@ -1584,20 +1683,14 @@ local function plain_line(s)
     s = s:gsub('^%s+', ''):gsub('%s+$', ''):gsub('^%[[%d:]+%]%s*', '');
     return s;
 end
-local last_event_skip_t = 0;
+-- The line only flags the live warp as interrupted: that warp stops at its next step, releases the event and
+-- queues the one retry itself. (Releasing and re-firing from here left the old warp task running beside its own
+-- retry; it then cancelled the retry's menu and cleared busy under it, so no retry ever went through.)
+-- Outside a live warp with an open event the line is ignored: a failed warp has already queued its retry.
 ashita.events.register('text_in', 'dw_text_in', function(e)
     if (plain_line(e.message or '') ~= 'Event skipped.') then return; end
     if (sw.active()) then return; end  -- /sw handles its own event skips (0x052 mode 2)
-    local now = os.clock();
-    if ((now - last_event_skip_t) < 2.0) then return; end
-    last_event_skip_t = now;
-    if (state.last_plan == nil) then return; end
-    full_release(state.menu_id or state.last_menu);
-    state.awaiting      = false;
-    state.block_menu    = false;
-    state.response_seen = false;
-    state.busy          = false;
-    schedule_retry('Event skipped');
+    if (state.busy and state.in_event) then state.interrupted = true; end
 end);
 
 ashita.events.register('load', 'load_cb', function()
